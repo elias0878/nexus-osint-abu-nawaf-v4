@@ -81,6 +81,7 @@ function Thumb({ src, href }: { src: string; href?: string }) {
 }
 
 function FeedItem({ it }: { it: Item }) {
+  const [full, setFull] = useState(false);
   const text = str(
     firstOf(it, [
       "text",
@@ -129,6 +130,12 @@ function FeedItem({ it }: { it: Item }) {
     (it.kind === "image" ? url : "");
   const snap = str(it.snapshot);
   const by = str(firstOf(it, ["by", "author", "forwardedFrom"]));
+  const replyTo = str(firstOf(it, ["reply_to", "replyToAuthor", "quoted_author"]));
+  const parentText = str(firstOf(it, ["parent_text", "replyToText", "quoted_text"]));
+  const whyReason = str(it.why_reason);
+  const deviceSource = str(it.device_source);
+  const addrClues = Array.isArray(it.addresses_mentioned) ? (it.addresses_mentioned as unknown[]).map(String) : [];
+  const numClues = Array.isArray(it.numbers_mentioned) ? (it.numbers_mentioned as unknown[]).map(String) : [];
   const tags = (Array.isArray(it.hashtags) ? it.hashtags : [])
     .map(String)
     .slice(0, 8);
@@ -142,13 +149,24 @@ function FeedItem({ it }: { it: Item }) {
   ).map(([k, ic]) => `${ic} ${Number(it[k]).toLocaleString("en")}`);
   if (!text && !ai && !aiDesc && !url && !img && !tags.length && !kws.length)
     return null;
+  const isLong = text.length > 900;
   return (
     <div className="flex min-w-0 gap-2 overflow-hidden rounded-lg border border-slate-800 bg-slate-900/50 p-2 text-[11px]">
       {/^https?:\/\//.test(img) && <Thumb src={img} href={url || undefined} />}
-      <div className="min-w-0 flex-1 space-y-0.5">
+      <div className="min-w-0 flex-1 space-y-1">
         <div className="flex flex-wrap items-center gap-2 text-[10px] text-slate-500">
           {at && <span className="mono">{fmtTs(at)}</span>}
           {by && <span className="text-violet-300">{by}</span>}
+          {replyTo && (
+            <span className="rounded bg-violet-950/60 px-1.5 text-violet-200" dir="ltr">
+              ↩️ @{replyTo.replace(/^@/, "")}
+            </span>
+          )}
+          {deviceSource && (
+            <span className="rounded bg-slate-800/80 px-1 text-slate-400">
+              📱 {deviceSource}
+            </span>
+          )}
           {typeof it.source === "string" && (
             <span className="rounded bg-slate-800/70 px-1 text-slate-400">
               {it.source}
@@ -184,6 +202,16 @@ function FeedItem({ it }: { it: Item }) {
             </a>
           )}
         </div>
+        {parentText && (
+          <div className="rounded border-r-2 border-violet-400 bg-slate-950/70 px-2 py-1 text-[10px] text-slate-300" dir="auto">
+            <b className="text-violet-300">نص الطرف الآخر:</b> «{parentText}»
+          </div>
+        )}
+        {whyReason && (
+          <div className="text-[10px] text-amber-200/90">
+            🎯 <b>لماذا:</b> {whyReason}
+          </div>
+        )}
         {ai && <div className="font-bold text-amber-200">🤖 {ai}</div>}
         {typeof it.title === "string" &&
           it.title &&
@@ -192,8 +220,31 @@ function FeedItem({ it }: { it: Item }) {
             <div className="font-bold text-slate-100">{it.title}</div>
           )}
         {text && (
-          <div className="whitespace-pre-wrap break-words text-slate-200">
-            {text.length > 500 ? `${text.slice(0, 500)}…` : text}
+          <div className="whitespace-pre-wrap break-words text-slate-200" dir="auto">
+            {!isLong || full ? text : `${text.slice(0, 900)}…`}
+            {isLong && (
+              <button
+                type="button"
+                onClick={() => setFull((v) => !v)}
+                className="mr-1.5 text-[10px] font-bold text-cyan-300 hover:underline"
+              >
+                {full ? "طيّ النص ▲" : `عرض النص الكامل (${text.length} حرف) ▼`}
+              </button>
+            )}
+          </div>
+        )}
+        {(addrClues.length > 0 || numClues.length > 0) && (
+          <div className="flex flex-wrap gap-1 pt-0.5">
+            {addrClues.map((c, idx) => (
+              <span key={`ac-${idx}`} className="rounded bg-emerald-950/50 px-1.5 py-0.5 text-[10px] text-emerald-200">
+                📍 {c}
+              </span>
+            ))}
+            {numClues.map((n, idx) => (
+              <span key={`nc-${idx}`} className="mono rounded bg-amber-950/50 px-1.5 py-0.5 text-[10px] text-amber-200" dir="auto">
+                🔢 {n}
+              </span>
+            ))}
           </div>
         )}
         {aiDesc && <div className="break-words text-slate-400">{aiDesc}</div>}

@@ -5,9 +5,13 @@ import { ACCOUNT_TYPES, TYPE_LABELS, entityUrl } from "@/lib/detect";
 import type {
   AliasRow,
   ArchiveProfileRow,
+  BiographicalDossierDTO,
   BreachIntelItem,
+  ChronoEventDTO,
   ConnectionAccountRow,
   ConnectionItem,
+  DiscourseIntelSummary,
+  DiscourseUtteranceDTO,
   EmailIntelItem,
   EmailRegisteredSite,
   ExtractedIntelSummary,
@@ -19,6 +23,7 @@ import type {
 import { getKeys, isBoilerplate } from "./util";
 import { isPlatformSuggestionDenied } from "./helpers";
 import { loadConnections } from "./connections";
+import { analyzeUtterance, normalizeAnyIso, type RawUtteranceInput } from "./discourse-intel";
 import { isVerifiedEntity, resolveOptions, type InvOptions } from "@/lib/types";
 
 /**
@@ -43,13 +48,16 @@ const SUMMARY_MODULES = [
   "x_profile",
   "x_osint",
   "x_engagement",
+  "tiktok",
   "tiktok_social",
+  "instagram_osint",
   "snapchat_osint",
   "reddit_osint",
   "telegram_osint",
   "bluesky_osint",
   "fediverse_osint",
   "youtube_osint",
+  "github",
   "followers_graph",
   "wayback_profile_history",
   "name_pivot",
@@ -61,6 +69,8 @@ const SUMMARY_MODULES = [
   "dl_git_js_secrets",
   "social_activity",
   "web_content",
+  "exif_forensics",
+  "domain_osint",
 ];
 
 const num = (v: unknown): number | null => (v == null || v === "" || Number.isNaN(Number(v)) ? null : Number(v));
@@ -379,15 +389,41 @@ export async function buildSummary(id: number): Promise<SummaryDTO | null> {
   const factList: ExtractedIntelSummary["facts"] = [];
   const gitAuthorMap = new Map<string, ExtractedIntelSummary["gitAuthors"][number]>();
   const postSamples: ExtractedPostSample[] = [];
+  const rawUtterances: RawUtteranceInput[] = [];
+  const exifChronoPoints: { url: string; at: string; camera?: string; gps?: string }[] = [];
+  const domainChronoPoints: { domain: string; at: string; registrar?: string }[] = [];
   const seenPosts = new Set<string>();
-  const pushPost = (p: ExtractedPostSample) => {
-    const txt = (p.text ?? "").trim();
+  const pushUtterance = (u: RawUtteranceInput) => {
+    const txt = (u.text ?? "").trim();
     if (!txt || txt.length < 4) return;
-    const k = `${p.platform}:${p.url || txt.slice(0, 80)}`;
-    if (seenPosts.has(k) || postSamples.length >= 30) return;
-    seenPosts.add(k);
-    postSamples.push({ ...p, text: txt.slice(0, 360) });
+    const k = `${u.platform}:${u.url || txt.slice(0, 120)}`;
+    const existingIdx = rawUtterances.findIndex((x) => `${x.platform}:${x.url || x.text.slice(0, 120)}` === k);
+    if (existingIdx >= 0) {
+      const ex = rawUtterances[existingIdx];
+      if (txt.length > ex.text.length || (u.parentText && !ex.parentText)) {
+        rawUtterances[existingIdx] = { ...ex, ...u, text: txt.length > ex.text.length ? txt : ex.text };
+      }
+      return;
+    }
+    if (rawUtterances.length < 120) rawUtterances.push({ ...u, text: txt.slice(0, 12_000) });
+    if (!seenPosts.has(k) && postSamples.length < 50) {
+      seenPosts.add(k);
+      postSamples.push({
+        platform: u.platform,
+        handle: u.handle,
+        text: txt.slice(0, 8000),
+        url: u.url ?? null,
+        at: typeof u.at === "string" ? u.at : null,
+        likes: u.likes ?? null,
+        replies: u.replies ?? null,
+        views: u.views ?? null,
+        replyTo: u.replyToHandle || u.quotedHandle || u.forwardedFrom || null,
+        parentText: u.parentText || u.quotedText || null,
+      });
+    }
   };
+
+  const snapChronoPoints: { h: string; rawAt: string; displayName?: string; bio?: string; address?: string; url?: string }[] = [];
 
   for (const e of identityEnts) {
     if (e.type === "email") ensureEmailItem(e.id, e.value);
@@ -649,67 +685,542 @@ export async function buildSummary(id: number): Promise<SummaryDTO | null> {
     } else if (r.module === "x_osint") {
       const h = String(d.handle ?? ent.value);
       for (const tw of Array.isArray(d.latest) ? (d.latest as Record<string, unknown>[]) : []) {
-        pushPost({
+        pushUtterance({
+          id: typeof tw.id === "string" ? tw.id : undefined,
           platform: "X",
           handle: h,
           text: String(tw.text ?? ""),
           url: typeof tw.url === "string" ? tw.url : null,
           at: typeof tw.at === "string" ? tw.at : null,
+          replyToHandle: typeof tw.reply_to === "string" ? tw.reply_to : null,
+          parentUrl: typeof tw.parent_url === "string" ? tw.parent_url : null,
+          parentText: typeof tw.parent_text === "string" ? tw.parent_text : null,
+          quotedHandle: typeof tw.quoted_author === "string" ? tw.quoted_author : null,
+          quotedText: typeof tw.quoted_text === "string" ? tw.quoted_text : null,
+          deviceClient: typeof tw.device_source === "string" ? tw.device_source : null,
+          media: Array.isArray(tw.media) ? (tw.media as string[]) : undefined,
+          altTexts: Array.isArray(tw.alt_texts) ? (tw.alt_texts as string[]) : undefined,
           likes: num(tw.likes),
           replies: num(tw.replies),
+          reposts: num(tw.reposts),
           views: num(tw.views),
         });
       }
     } else if (r.module === "x_engagement") {
       const h = String(d.handle ?? ent.value);
       for (const tw of Array.isArray(d.tweets) ? (d.tweets as Record<string, unknown>[]) : []) {
-        pushPost({
+        pushUtterance({
+          id: typeof tw.id === "string" ? tw.id : undefined,
           platform: "X",
           handle: h,
           text: String(tw.text ?? ""),
           url: typeof tw.url === "string" ? tw.url : null,
           at: typeof tw.at === "string" ? tw.at : null,
+          replyToHandle: typeof tw.reply_to === "string" ? tw.reply_to : null,
+          parentUrl: typeof tw.parent_url === "string" ? tw.parent_url : null,
+          parentText: typeof tw.parent_text === "string" ? tw.parent_text : null,
+          quotedHandle: typeof tw.quoted_author === "string" ? tw.quoted_author : null,
+          quotedText: typeof tw.quoted_text === "string" ? tw.quoted_text : null,
+          deviceClient: typeof tw.device_source === "string" ? tw.device_source : null,
           likes: num(tw.likes),
           replies: num(tw.replies),
+          reposts: num(tw.reposts),
+          views: num(tw.views),
         });
       }
     } else if (r.module === "telegram_osint") {
       const h = String(d.channel ?? d.handle ?? ent.value);
-      for (const m of Array.isArray(d.messages) ? (d.messages as Record<string, unknown>[]) : []) {
-        pushPost({
+      const msgs = Array.isArray(d.latest_messages)
+        ? (d.latest_messages as Record<string, unknown>[])
+        : Array.isArray(d.messages)
+          ? (d.messages as Record<string, unknown>[])
+          : [];
+      for (const m of msgs) {
+        pushUtterance({
+          id: typeof m.id === "string" ? m.id : undefined,
           platform: "Telegram",
           handle: h,
           text: String(m.text ?? ""),
           url: typeof m.url === "string" ? m.url : null,
-          at: typeof m.date === "string" ? m.date : null,
+          at: typeof m.at === "string" ? m.at : typeof m.date === "string" ? m.date : null,
+          replyToHandle: typeof m.replyToAuthor === "string" ? m.replyToAuthor : null,
+          parentUrl: typeof m.replyToUrl === "string" ? m.replyToUrl : null,
+          parentText: typeof m.replyToText === "string" ? m.replyToText : null,
+          forwardedFrom: typeof m.forwardedFrom === "string" ? m.forwardedFrom : typeof m.forwardedFromName === "string" ? m.forwardedFromName : null,
+          media: typeof m.photo === "string" ? [m.photo] : undefined,
           views: num(m.views),
         });
       }
     } else if (r.module === "bluesky_osint") {
       const h = String(d.handle ?? ent.value);
       for (const m of Array.isArray(d.sampled_posts) ? (d.sampled_posts as Record<string, unknown>[]) : []) {
-        pushPost({ platform: "Bluesky", handle: h, text: String(m.text ?? ""), at: typeof m.at === "string" ? m.at : null, likes: num(m.likes), replies: num(m.replies) });
+        pushUtterance({
+          platform: "Bluesky",
+          handle: h,
+          text: String(m.text ?? ""),
+          at: typeof m.at === "string" ? m.at : null,
+          likes: num(m.likes),
+          replies: num(m.replies),
+          reposts: num(m.reposts),
+        });
       }
     } else if (r.module === "fediverse_osint") {
       const h = String(d.acct ?? ent.value);
       for (const m of Array.isArray(d.recent_statuses) ? (d.recent_statuses as Record<string, unknown>[]) : []) {
-        pushPost({ platform: "Mastodon", handle: h, text: String(m.text ?? ""), url: typeof m.url === "string" ? m.url : null, at: typeof m.at === "string" ? m.at : null });
+        pushUtterance({
+          platform: "Mastodon",
+          handle: h,
+          text: String(m.text ?? ""),
+          url: typeof m.url === "string" ? m.url : null,
+          at: typeof m.at === "string" ? m.at : null,
+          likes: num(m.likes),
+          reposts: num(m.boosts),
+        });
+      }
+    } else if (r.module === "reddit_osint") {
+      const h = String(d.username ?? ent.value);
+      for (const s of Array.isArray(d.submissions) ? (d.submissions as Record<string, unknown>[]) : []) {
+        pushUtterance({
+          platform: "Reddit",
+          handle: h,
+          title: typeof s.title === "string" ? `[r/${s.subreddit ?? ""}] ${s.title}` : null,
+          text: String(s.selftext ?? s.text ?? s.title ?? ""),
+          url: typeof s.url === "string" ? s.url : null,
+          at: typeof s.created_at === "string" ? s.created_at : typeof s.at === "string" ? s.at : null,
+          likes: num(s.score),
+          replies: num(s.comments),
+        });
+      }
+      for (const cm of Array.isArray(d.comments) ? (d.comments as Record<string, unknown>[]) : []) {
+        pushUtterance({
+          platform: "Reddit",
+          handle: h,
+          interactionKind: "comment",
+          replyToHandle: typeof cm.subreddit === "string" ? `r/${cm.subreddit}` : null,
+          parentText: typeof cm.link_title === "string" ? cm.link_title : null,
+          text: String(cm.body ?? cm.text ?? ""),
+          url: typeof cm.permalink === "string" ? cm.permalink : typeof cm.url === "string" ? cm.url : null,
+          at: typeof cm.created_at === "string" ? cm.created_at : typeof cm.at === "string" ? cm.at : null,
+          likes: num(cm.score),
+        });
+      }
+    } else if (r.module === "tiktok_social") {
+      const h = String(d.handle ?? ent.value);
+      for (const v of Array.isArray(d.videos) ? (d.videos as Record<string, unknown>[]) : []) {
+        pushUtterance({
+          platform: "TikTok",
+          handle: h,
+          text: String(v.desc ?? v.text ?? ""),
+          url: typeof v.url === "string" ? v.url : null,
+          at: typeof v.at === "string" ? v.at : null,
+          views: num(v.plays),
+          media: typeof v.cover === "string" ? [v.cover] : undefined,
+        });
+      }
+    } else if (r.module === "youtube_osint") {
+      const h = String(d.handle ?? ent.value);
+      for (const v of Array.isArray(d.recent_videos) ? (d.recent_videos as Record<string, unknown>[]) : []) {
+        pushUtterance({
+          platform: "YouTube",
+          handle: h,
+          title: typeof v.title === "string" ? v.title : null,
+          text: String(v.desc ?? v.title ?? ""),
+          url: typeof v.url === "string" ? v.url : null,
+          at: typeof v.published === "string" ? v.published : null,
+          views: num(v.views),
+        });
+      }
+    } else if (r.module === "github") {
+      const h = String(d.login ?? ent.value);
+      for (const cm of Array.isArray(d.commit_messages) ? (d.commit_messages as Record<string, unknown>[]) : []) {
+        pushUtterance({
+          platform: "GitHub",
+          handle: h,
+          interactionKind: "commit",
+          title: typeof cm.repo === "string" ? `[${cm.repo}]` : null,
+          text: String(cm.text ?? ""),
+          url: typeof cm.url === "string" ? cm.url : null,
+          at: typeof cm.at === "string" ? cm.at : null,
+        });
+      }
+      for (const iss of Array.isArray(d.issues_and_discussions) ? (d.issues_and_discussions as Record<string, unknown>[]) : []) {
+        pushUtterance({
+          platform: "GitHub",
+          handle: h,
+          interactionKind: "comment",
+          replyToHandle: typeof iss.repo === "string" ? iss.repo : null,
+          title: typeof iss.title === "string" ? iss.title : null,
+          text: String(iss.text ?? ""),
+          url: typeof iss.url === "string" ? iss.url : null,
+          at: typeof iss.at === "string" ? iss.at : null,
+        });
+      }
+    } else if (r.module === "exif_forensics") {
+      const exAt = typeof d.date_original === "string" ? d.date_original : typeof d.created === "string" ? d.created : null;
+      if (exAt) {
+        const gpsObj = d.gps as { lat?: number; lon?: number } | undefined;
+        exifChronoPoints.push({
+          url: ent.value,
+          at: exAt,
+          camera: [d.make, d.model].filter(Boolean).join(" ") || undefined,
+          gps: gpsObj?.lat != null && gpsObj?.lon != null ? `${gpsObj.lat}, ${gpsObj.lon}` : undefined,
+        });
+      }
+    } else if (r.module === "domain_osint") {
+      const cr = typeof d.created === "string" ? d.created : typeof (d.whois as Record<string, unknown> | undefined)?.created === "string" ? String((d.whois as Record<string, unknown>).created) : null;
+      if (cr) {
+        domainChronoPoints.push({
+          domain: ent.value,
+          at: cr,
+          registrar: typeof d.registrar === "string" ? d.registrar : undefined,
+        });
+      }
+    } else if (r.module === "snapchat_osint") {
+      const h = String(d.handle ?? ent.value);
+      if (typeof d.account_created === "string" && d.account_created) {
+        snapChronoPoints.push({
+          h,
+          rawAt: d.account_created,
+          displayName: typeof d.display_name === "string" ? d.display_name : undefined,
+          bio: typeof d.bio === "string" ? d.bio : undefined,
+          address: typeof d.address === "string" ? d.address : undefined,
+          url: typeof d.url === "string" ? d.url : `https://www.snapchat.com/add/${h}`,
+        });
+      }
+      for (const sp of Array.isArray(d.spotlight) ? (d.spotlight as Record<string, unknown>[]) : []) {
+        pushUtterance({
+          platform: "Snapchat Spotlight",
+          handle: h,
+          text: String(sp.text ?? sp.title ?? sp.description ?? ""),
+          url: typeof sp.url === "string" ? sp.url : null,
+          at: typeof sp.at === "string" ? sp.at : typeof sp.timestamp === "number" ? sp.timestamp : null,
+          views: num(sp.views),
+        });
+      }
+      for (const hl of Array.isArray(d.highlights) ? (d.highlights as Record<string, unknown>[]) : []) {
+        pushUtterance({
+          platform: "Snapchat Highlights",
+          handle: h,
+          text: String(hl.title ?? hl.text ?? ""),
+          url: typeof hl.url === "string" ? hl.url : null,
+          at: typeof hl.at === "string" ? hl.at : null,
+        });
+      }
+    } else if (r.module === "instagram_osint") {
+      const h = String(d.handle ?? ent.value);
+      for (const ip of Array.isArray(d.posts) ? (d.posts as Record<string, unknown>[]) : []) {
+        pushUtterance({
+          platform: "Instagram",
+          handle: h,
+          text: String(ip.caption ?? ip.text ?? ""),
+          url: typeof ip.url === "string" ? ip.url : null,
+          at: typeof ip.at === "string" ? ip.at : typeof ip.taken_at === "number" ? ip.taken_at : null,
+          likes: num(ip.likes),
+          replies: num(ip.comments),
+          views: num(ip.views),
+        });
       }
     } else if (r.module === "social_activity" || r.module === "web_content") {
       const h = ent.value;
-      const plat = String(d.platform ?? ent.label ?? ent.type);
+      const plat = String(d.platform ?? d.site_name ?? ent.label ?? ent.type);
       const posts = Array.isArray(d.posts) ? (d.posts as Record<string, unknown>[]) : Array.isArray(d.recent_posts) ? (d.recent_posts as Record<string, unknown>[]) : [];
       for (const p of posts) {
-        pushPost({
+        pushUtterance({
           platform: plat,
           handle: h,
+          interactionKind: r.module === "web_content" ? "article" : "original",
+          title: typeof p.title === "string" ? p.title : null,
           text: String(p.text ?? p.title ?? p.excerpt ?? ""),
           url: typeof p.url === "string" ? p.url : null,
           at: typeof p.at === "string" ? p.at : typeof p.date === "string" ? p.date : null,
+          media: Array.isArray(p.media) ? (p.media as string[]) : undefined,
+        });
+      }
+      if (r.module === "web_content" && !posts.length && typeof d.main_text === "string" && d.main_text.trim().length >= 25) {
+        pushUtterance({
+          platform: plat,
+          handle: typeof d.byline === "string" && d.byline ? d.byline : h,
+          interactionKind: "article",
+          title: typeof d.title === "string" ? d.title : null,
+          text: d.main_text,
+          url: typeof d.url === "string" ? d.url : ent.value,
+          at: typeof d.published === "string" ? d.published : typeof d.modified === "string" ? d.modified : null,
+        });
+      }
+      if (r.module === "web_content") {
+        const wpComments = Array.isArray((d.wordpress_intel as Record<string, unknown> | undefined)?.comments)
+          ? ((d.wordpress_intel as { comments: Record<string, unknown>[] }).comments)
+          : [];
+        for (const wc of wpComments) {
+          pushUtterance({
+            platform: `${plat} (تعليق)`,
+            handle: String(wc.author_name ?? h),
+            interactionKind: "comment",
+            replyToHandle: h,
+            text: String(wc.text ?? ""),
+            url: typeof wc.author_url === "string" ? wc.author_url : ent.value,
+            at: typeof wc.date === "string" ? wc.date : null,
+          });
+        }
+      }
+    }
+  }
+
+  // ---------- التحليل الخطابي العميق لكل النصوص والردود (v5.0) ----------
+  const analyzedUtterances: DiscourseUtteranceDTO[] = rawUtterances
+    .map((u) => analyzeUtterance(u))
+    .sort((a, b) => (b.when.iso ?? "").localeCompare(a.when.iso ?? ""));
+
+  // إثراء postSamples بسبب الرد إن وُجد
+  for (const ps of postSamples) {
+    const match = analyzedUtterances.find((u) => (ps.url && u.url === ps.url) || u.fullText.startsWith(ps.text.slice(0, 60)));
+    if (match) ps.whyReason = match.why.reasonAr;
+  }
+
+  const replyTargetsMap = new Map<string, { handle: string; platform: string; count: number }>();
+  const intentsMap = new Map<string, number>();
+  const clientsMap = new Map<string, number>();
+  const allAddrsSet = new Set<string>();
+  const allNumsSet = new Set<string>();
+  let fullCharsTotal = 0;
+  let repliesCnt = 0;
+  let quotesCnt = 0;
+  let withAddrCnt = 0;
+  let withNumCnt = 0;
+
+  for (const u of analyzedUtterances) {
+    fullCharsTotal += u.fullText.length;
+    if (u.interaction.kind === "reply" || u.interaction.kind === "comment") repliesCnt++;
+    if (u.interaction.kind === "quote") quotesCnt++;
+    if (u.clues.addresses.length) {
+      withAddrCnt++;
+      for (const a of u.clues.addresses) allAddrsSet.add(`${a.kindAr}: ${a.value}`);
+    }
+    if (u.clues.numbers.length) {
+      withNumCnt++;
+      for (const n of u.clues.numbers) allNumsSet.add(`${n.label}: ${n.value}`);
+    }
+    if (u.interaction.targetHandle) {
+      const tk = `${u.platform}:${u.interaction.targetHandle.toLowerCase()}`;
+      const ex = replyTargetsMap.get(tk) ?? { handle: u.interaction.targetHandle, platform: u.platform, count: 0 };
+      ex.count++;
+      replyTargetsMap.set(tk, ex);
+    }
+    intentsMap.set(u.why.intentAr, (intentsMap.get(u.why.intentAr) ?? 0) + 1);
+    if (u.deviceClient) clientsMap.set(u.deviceClient, (clientsMap.get(u.deviceClient) ?? 0) + 1);
+  }
+
+  const discourseIntel: DiscourseIntelSummary = {
+    utterances: analyzedUtterances.slice(0, 100),
+    stats: {
+      totalTexts: analyzedUtterances.length,
+      fullChars: fullCharsTotal,
+      repliesCount: repliesCnt,
+      quotesCount: quotesCnt,
+      withAddressesCount: withAddrCnt,
+      withNumbersCount: withNumCnt,
+      topRepliedHandles: [...replyTargetsMap.values()].sort((a, b) => b.count - a.count).slice(0, 15),
+      topIntents: [...intentsMap.entries()].sort((a, b) => b[1] - a[1]).map(([intentAr, count]) => ({ intentAr, count })),
+      deviceClients: [...clientsMap.entries()].sort((a, b) => b[1] - a[1]).map(([client, count]) => ({ client, count })),
+      allExtractedAddresses: [...allAddrsSet].slice(0, 30),
+      allExtractedNumbers: [...allNumsSet].slice(0, 30),
+    },
+  };
+
+  // ---------- بناء خط التسلسل الزمني الجنائي الموحّد لحياة الهدف الرقمية (Master Chronology) ----------
+  const chronoEvents: ChronoEventDTO[] = [];
+  const seenChrono = new Set<string>();
+  const pushChrono = (ev: Omit<ChronoEventDTO, "iso" | "ts" | "year" | "yearMonth" | "day" | "timeUtc"> & { rawAt: unknown }) => {
+    const iso = normalizeAnyIso(ev.rawAt, ev.url);
+    if (!iso) return;
+    const ts = Date.parse(iso);
+    if (Number.isNaN(ts)) return;
+    const dedupeKey = `${ev.category}:${iso.slice(0, 16)}:${ev.actor}:${ev.title.slice(0, 60)}`;
+    if (seenChrono.has(dedupeKey)) return;
+    seenChrono.add(dedupeKey);
+    chronoEvents.push({
+      id: ev.id,
+      iso,
+      ts,
+      year: iso.slice(0, 4),
+      yearMonth: iso.slice(0, 7),
+      day: iso.slice(0, 10),
+      timeUtc: iso.slice(11, 19),
+      category: ev.category,
+      badgeAr: ev.badgeAr,
+      platform: ev.platform,
+      actor: ev.actor,
+      title: ev.title,
+      fullText: ev.fullText,
+      targetHandle: ev.targetHandle,
+      parentText: ev.parentText,
+      whyAr: ev.whyAr,
+      cluesSummary: ev.cluesSummary,
+      url: ev.url,
+      corroborated: ev.corroborated,
+    });
+  };
+
+  // 1) تأسيس الحسابات المنصّية
+  for (const p of platforms) {
+    if (p.created) {
+      pushChrono({
+        id: `acct:${p.platform}:${p.handle}`,
+        rawAt: p.created,
+        category: "account_created",
+        badgeAr: "تأسيس حساب",
+        platform: p.platform,
+        actor: `@${p.handle}`,
+        title: `إنشاء حساب ${p.platform} (@${p.handle})${p.name ? ` — الاسم: ${p.name}` : ""}`,
+        fullText: `تاريخ التسجيل الموثّق للحساب على ${p.platform}.${p.reasons.length ? ` قرائن الارتباط: ${p.reasons.join(" + ")}.` : ""}`,
+        cluesSummary: p.followers != null ? [`المتابعون: ${p.followers.toLocaleString("en")}`] : [],
+        url: p.url,
+        corroborated: p.corroborated,
+      });
+    }
+  }
+  // 2) تسجيل النطاقات وحسابات سناب شات
+  for (const sp of snapChronoPoints) {
+    pushChrono({
+      id: `snap:${sp.h}`,
+      rawAt: sp.rawAt,
+      category: "account_created",
+      badgeAr: "تأسيس حساب",
+      platform: "Snapchat",
+      actor: `@${sp.h}`,
+      title: `إنشاء حساب Snapchat (@${sp.h})${sp.displayName ? ` — ${sp.displayName}` : ""}`,
+      fullText: sp.bio ? `السيرة في سناب شات: ${sp.bio}` : "حساب Snapchat عام.",
+      cluesSummary: sp.address ? [`📍 الموقع: ${sp.address}`] : [],
+      url: sp.url ?? `https://www.snapchat.com/add/${sp.h}`,
+      corroborated: true,
+    });
+  }
+  for (const dm of domainChronoPoints) {
+    pushChrono({
+      id: `dom:${dm.domain}`,
+      rawAt: dm.at,
+      category: "domain_infra",
+      badgeAr: "تسجيل نطاق",
+      platform: "WHOIS/DNS",
+      actor: dm.domain,
+      title: `تسجيل النطاق ${dm.domain}`,
+      fullText: `تاريخ تسجيل النطاق في سجلات WHOIS${dm.registrar ? ` عبر المسجّل ${dm.registrar}` : ""}.`,
+      cluesSummary: [],
+      url: `https://${dm.domain}`,
+      corroborated: true,
+    });
+  }
+  // 3) اللقطات الأرشيفية التاريخية (Wayback)
+  for (const ar of archive) {
+    for (const pt of ar.timeline) {
+      if (!pt.at) continue;
+      pushChrono({
+        id: `wb:${ar.platform}:${ar.handle}:${pt.at}`,
+        rawAt: pt.at,
+        category: "archive",
+        badgeAr: "أرشيف تاريخي",
+        platform: ar.platform,
+        actor: `@${pt.handle || ar.handle}`,
+        title: `لقطة أرشيفية لحساب ${ar.platform} — الاسم حينها: «${pt.name || "—"}»`,
+        fullText: pt.bio ? `السيرة المؤرشفة: ${pt.bio}` : "نسخة محفوظة في أرشيف الإنترنت.",
+        cluesSummary: [
+          ...(pt.followers != null ? [`متابعون حينها: ${pt.followers}`] : []),
+          ...(pt.posts != null ? [`منشورات حينها: ${pt.posts}`] : []),
+        ],
+        url: ar.url,
+        corroborated: ar.corroborated,
+      });
+    }
+  }
+  // 4) الحوادث الأمنية والتسريبات وبرمجيات السرقة
+  for (const b of breachMap.values()) {
+    for (const sm of b.stealerSamples) {
+      if (sm.date) {
+        pushChrono({
+          id: `stealer:${b.target}:${sm.date}`,
+          rawAt: sm.date,
+          category: "breach",
+          badgeAr: "اختراق Infostealer",
+          platform: "HudsonRock",
+          actor: b.target,
+          title: `إصابة جهاز مرتبط بـ ${b.target} ببرمجية سارقة بيانات`,
+          fullText: `رُصدت إصابة ببرمجية سرقة بيانات (${b.totalUserServices} خدمة مستخدم متأثرة).${sm.os ? ` نظام التشغيل: ${sm.os}.` : ""}${sm.ip ? ` عنوان IP: ${sm.ip}.` : ""}`,
+          cluesSummary: sm.topPasswords?.length ? [`نماذج كلمات مرور مقنّعة: ${sm.topPasswords.slice(0, 3).join(", ")}`] : [],
+          corroborated: true,
+        });
+      }
+    }
+    for (const xb of b.xonBreaches) {
+      if (xb.date) {
+        pushChrono({
+          id: `breach:${b.target}:${xb.name}`,
+          rawAt: xb.date,
+          category: "breach",
+          badgeAr: "تسريب قاعدة بيانات",
+          platform: xb.name || "Breach",
+          actor: b.target,
+          title: `ظهور ${b.target} في تسريب ${xb.name}`,
+          fullText: `البيانات المكشوفة: ${(xb.dataClasses ?? []).join("، ") || "بريد إلكتروني وبيانات حساب"}.`,
+          cluesSummary: [],
+          corroborated: true,
         });
       }
     }
   }
+  // 5) بيانات التقاط الصور الأصلية (EXIF)
+  for (const ex of exifChronoPoints) {
+    pushChrono({
+      id: `exif:${ex.url}`,
+      rawAt: ex.at,
+      category: "media_exif",
+      badgeAr: "التقاط صورة EXIF",
+      platform: "EXIF",
+      actor: ex.camera || "كاميرا/هاتف",
+      title: `تاريخ التقاط صورة أصلي من بيانات EXIF${ex.camera ? ` (${ex.camera})` : ""}`,
+      fullText: `صورة تحمل طابع التقاط زمني مضمّن.${ex.gps ? ` إحداثيات GPS: ${ex.gps}` : ""}`,
+      cluesSummary: ex.gps ? [`GPS: ${ex.gps}`] : [],
+      url: ex.url,
+      corroborated: true,
+    });
+  }
+  // 6) كل المنشورات والردود والاقتباسات والالتزامات البرمجية والمقالات (بالنص الكامل والسياق!)
+  for (const u of analyzedUtterances) {
+    if (!u.when.iso) continue;
+    const isReplyOrQuote = u.interaction.kind === "reply" || u.interaction.kind === "comment" || u.interaction.kind === "quote";
+    const isCommit = u.interaction.kind === "commit";
+    const cluesArr = [
+      ...u.clues.addresses.map((a) => `📍 ${a.kindAr}: ${a.value}`),
+      ...u.clues.numbers.map((n) => `🔢 ${n.label}: ${n.value}`),
+      ...u.clues.contacts.slice(0, 3).map((c) => `🔗 ${c.label ?? c.kind}: ${c.value}`),
+      ...u.clues.disclosures.slice(0, 3).map((d) => `🪪 ${d.label}: ${d.value}`),
+    ];
+    pushChrono({
+      id: `utt:${u.id}`,
+      rawAt: u.when.iso,
+      category: isCommit ? "git_commit" : isReplyOrQuote ? "reply" : "post",
+      badgeAr: u.interaction.kindAr,
+      platform: u.platform,
+      actor: `@${u.handle}`,
+      title: u.interaction.targetHandle
+        ? `${u.interaction.kindAr} من @${u.handle} إلى @${u.interaction.targetHandle} (${u.why.intentAr})`
+        : `${u.interaction.kindAr} عبر ${u.platform} (@${u.handle}) — ${u.why.intentAr}`,
+      fullText: u.fullText,
+      targetHandle: u.interaction.targetHandle,
+      parentText: u.interaction.parentText,
+      whyAr: u.why.reasonAr,
+      cluesSummary: cluesArr,
+      url: u.url,
+      corroborated: true,
+    });
+  }
+
+  chronoEvents.sort((a, b) => a.ts - b.ts);
+  const earliestIso = chronoEvents[0]?.iso ?? null;
+  const latestIso = chronoEvents[chronoEvents.length - 1]?.iso ?? null;
+  const activeSpanYears =
+    earliestIso && latestIso
+      ? Math.max(0.1, +((Date.parse(latestIso) - Date.parse(earliestIso)) / (86_400_000 * 365.25)).toFixed(1))
+      : null;
 
   const emailIntel = [...emailMap.values()].sort((a, b) => b.registeredSites.length - a.registeredSites.length);
   const breachIntel = [...breachMap.values()].sort((a, b) => Number(b.infostealerCompromised) - Number(a.infostealerCompromised) || b.leakcheckCount + b.xonBreaches.length - (a.leakcheckCount + a.xonBreaches.length));
@@ -719,6 +1230,112 @@ export async function buildSummary(id: number): Promise<SummaryDTO | null> {
     facts: factList,
     gitAuthors: [...gitAuthorMap.values()].sort((a, b) => b.commits - a.commits),
     recentPosts: postSamples,
+  };
+
+  // ---------- بناء ملف «نمط السيرة» السردي التحليلي (Biographical Dossier) ----------
+  const confirmedNames = pick("name").map((x) => x.value);
+  const confirmedLocs = pick("location").map((x) => x.value);
+  const confirmedEmails = pick("email").map((x) => x.value);
+  const confirmedPhones = pick("phone").map((x) => x.value);
+  const confirmedPlatforms = platforms.filter((p) => p.corroborated);
+
+  const primaryName = confirmedNames[0] || extractedIntel.kunyas[0] || inv[0].seed;
+  const headlineAr = `ملف سيرة استخباراتية للهدف «${primaryName}» (البذرة: ${inv[0].seed}) — يضم ${confirmedPlatforms.length} حساباً مؤكّداً، و${discourseIntel.stats.totalTexts} نصاً/ردّاً محلَّلاً بالكامل، و${chronoEvents.length} حدثاً مؤرَّخاً${earliestIso ? ` يمتد من ${earliestIso.slice(0, 10)} حتى ${latestIso?.slice(0, 10)}` : ""}.`;
+
+  const biographicalDossier: BiographicalDossierDTO = {
+    headlineAr,
+    earliestSeenIso: earliestIso,
+    latestSeenIso: latestIso,
+    activeSpanYears,
+    chapters: [
+      {
+        id: "bio_identity",
+        title: "الفصل الأول: الهوية الشخصية والكُنى والتموضع الجغرافي",
+        summaryAr: confirmedNames.length || confirmedLocs.length
+          ? `تشير القرائن المؤكدة إلى ارتباط الهدف بالاسم ${confirmedNames.join(" / ") || "غير المعلن صراحةً"}${extractedIntel.kunyas.length ? ` والكنية/اللقب (${extractedIntel.kunyas.join("، ")})` : ""}${extractedIntel.roles.length ? `، ويعرّف نفسه مهنياً بـ (${extractedIntel.roles.join("، ")})` : ""}${confirmedLocs.length ? `، مع تمركز جغرافي معلن أو مستنتج في (${confirmedLocs.join("، ")})` : ""}.`
+          : `لم يصرّح الهدف باسم ثلاثي مباشر في الحقول العلنية؛ يعتمد التتبع على المعرّفات المتقاطعة والسِّيَر الذاتية والخطاب النصي.`,
+        bullets: [
+          ...(confirmedNames.length ? [`الأسماء المثبتة: ${confirmedNames.join(" · ")}`] : []),
+          ...(extractedIntel.kunyas.length ? [`الكُنى والألقاب المرصودة: ${extractedIntel.kunyas.join(" · ")}`] : []),
+          ...(extractedIntel.roles.length ? [`المهن والأدوار الوظيفية المعلنة: ${extractedIntel.roles.join(" · ")}`] : []),
+          ...(confirmedLocs.length ? [`المواقع الجغرافية المثبتة: ${confirmedLocs.join(" · ")}`] : []),
+          ...bios.filter((b) => b.corroborated).slice(0, 5).map((b) => `السيرة على ${b.platform} (@${b.handle}): «${b.bio.replace(/\s+/g, " ").trim()}»`),
+        ],
+      },
+      {
+        id: "bio_genesis",
+        title: "الفصل الثاني: النشأة الرقمية وتسلسل بناء الحسابات عبر الزمن",
+        summaryAr: confirmedPlatforms.length
+          ? `يمتلك الهدف حضوراً رقمياً مؤكّداً عبر ${confirmedPlatforms.length} منصة (${confirmedPlatforms.map((p) => `${p.platform}: @${p.handle}`).slice(0, 6).join("، ")})${earliestIso ? `، يعود أقدم أثر زمني موثّق فيه إلى ${earliestIso.slice(0, 10)}` : ""}.`
+          : `رُصدت مؤشرات أولية قيد التوسع دون اكتمال سلسلة حسابات متعددة المؤشرات بعد.`,
+        bullets: [
+          ...confirmedPlatforms
+            .slice()
+            .sort((a, b) => (a.created ?? "9999").localeCompare(b.created ?? "9999"))
+            .map(
+              (p) =>
+                `${p.platform} (@${p.handle})${p.created ? ` — أُنشئ في ${p.created.slice(0, 10)}` : ""}${p.followers != null ? ` · المتابعون: ${p.followers.toLocaleString("en")}` : ""}${p.posts != null ? ` · المنشورات: ${p.posts.toLocaleString("en")}` : ""} (${p.reasons.join(" + ") || "مؤكّد"})`,
+            ),
+          ...archive.map(
+            (ar) =>
+              `الأرشيف التاريخي (${ar.platform}: @${ar.handle}): ${ar.snapshots} لقطة بين ${ar.first?.slice(0, 10) ?? "?"} و${ar.last?.slice(0, 10) ?? "?"}${ar.names.length ? ` — أسماء تاريخية: ${ar.names.join("، ")}` : ""}${ar.handles.length ? ` — معرّفات سابقة: ${ar.handles.join("، ")}` : ""}`,
+          ),
+        ],
+      },
+      {
+        id: "bio_discourse",
+        title: "الفصل الثالث: تحليل الخطاب والنصوص الكاملة والردود («ماذا قال · على من رد · ولماذا»)",
+        summaryAr: discourseIntel.stats.totalTexts
+          ? `حُلِّل إجمالاً ${discourseIntel.stats.totalTexts} نصاً كاملاً (${discourseIntel.stats.fullChars.toLocaleString("en")} حرفاً بلا اقتطاع)، بينها ${discourseIntel.stats.repliesCount} ردود/تعليقات و${discourseIntel.stats.quotesCount} اقتباسات. تتركز مقاصد خطابه حول: ${discourseIntel.stats.topIntents.slice(0, 4).map((i) => `${i.intentAr} (${i.count})`).join("، ")}.`
+          : `لا تتوافر منشورات نصية علنية كافية لتحليل النمط الخطابي.`,
+        bullets: [
+          ...(discourseIntel.stats.topRepliedHandles.length
+            ? [`أكثر الجهات التي ردّ عليها أو حاورها: ${discourseIntel.stats.topRepliedHandles.slice(0, 8).map((r) => `@${r.handle} على ${r.platform} (${r.count}×)`).join(" · ")}`]
+            : []),
+          ...(discourseIntel.stats.allExtractedAddresses.length
+            ? [`عناوين ومواقع ذُكرت صراحةً داخل النصوص: ${discourseIntel.stats.allExtractedAddresses.join(" · ")}`]
+            : []),
+          ...(discourseIntel.stats.allExtractedNumbers.length
+            ? [`أرقام وهواتف وحسابات مالية/مبالغ ذُكرت داخل النصوص: ${discourseIntel.stats.allExtractedNumbers.join(" · ")}`]
+            : []),
+          ...(discourseIntel.stats.deviceClients.length
+            ? [`بصمة الأجهزة والتطبيقات المستخدمة في النشر: ${discourseIntel.stats.deviceClients.map((d) => `${d.client} (${d.count}×)`).join(" · ")}`]
+            : []),
+          ...extractedIntel.facts.slice(0, 8).map((f) => `إفصاح نصي (${f.label ?? f.kind}): ${f.value}${f.quote ? ` — الشاهد: «${f.quote}»` : ""}`),
+        ],
+      },
+      {
+        id: "bio_tech_security",
+        title: "الفصل الرابع: البريد الإلكتروني والبصمة البرمجية والتسريبات الأمنية",
+        summaryAr:
+          confirmedEmails.length || confirmedPhones.length || breachIntel.length || extractedIntel.gitAuthors.length
+            ? `ترتبط بالهدف ${confirmedEmails.length} عناوين بريد و${confirmedPhones.length} أرقام هاتف مثبتة، مع رصد ${emailIntel.reduce((s, e) => s + e.registeredSites.length, 0)} خدمة مسجّلة بالبريد و${breachIntel.length} سجلات انكشاف أمني.`
+            : `لم يُرصد انكشاف بريدي أو برمجي مباشر ضمن المصادر المفحوصة.`,
+        bullets: [
+          ...confirmedEmails.map((e) => `بريد إلكتروني مثبت: ${e}`),
+          ...confirmedPhones.map((p) => `رقم هاتف مثبت: ${p}`),
+          ...emailIntel.flatMap((em) =>
+            em.registeredSites.length
+              ? [`المنصات المسجّل بها ${em.email}: ${em.registeredSites.map((s) => `${s.site}${s.username ? ` (@${s.username})` : ""}`).join("، ")}`]
+              : [],
+          ),
+          ...extractedIntel.gitAuthors.map((g) => `بصمة Git البرمجية (${g.user}): ${g.name || "—"} <${g.email}> (${g.commits} التزام)`),
+          ...breachIntel.map(
+            (b) =>
+              `انكشاف أمني (${b.target}): ${b.infostealerCompromised ? `إصابة Infostealer مؤكدة (${b.totalUserServices} خدمة متأثرة)` : ""}${b.leakcheckCount ? ` · LeakCheck: ${b.leakcheckCount} سجل` : ""}${b.xonBreaches.length ? ` · تسريبات: ${b.xonBreaches.map((x) => x.name).join("، ")}` : ""}`,
+          ),
+        ],
+      },
+      {
+        id: "bio_network",
+        title: "الفصل الخامس: شبكة العلاقات والمتفاعلين والبنية التحتية",
+        summaryAr: `تضم الدائرة المحيطة ${friends.length} حسابات متفاعلة، و${mutual.length} صلات متقاطعة بين أكثر من منصة، و${ ents.filter((e) => e.type === "domain").length } نطاقات مرتبطة.`,
+        bullets: [
+          ...mutual.slice(0, 8).map((m) => `صلة متقاطعة عالية الأهمية: ${m.value} (مشترك في ${m.links} حسابات: ${m.accounts.join("، ")})`),
+          ...friends.slice(0, 8).map((f) => `تفاعل متكرر: ${f.value} — ${f.relation}`),
+        ],
+      },
+    ],
   };
 
   const unverifiedCount = platforms.filter((p) => !p.corroborated).length;
@@ -780,6 +1397,9 @@ export async function buildSummary(id: number): Promise<SummaryDTO | null> {
     emailIntel,
     breachIntel,
     extractedIntel,
+    discourseIntel,
+    masterChronology: chronoEvents,
+    biographicalDossier,
     verifiedThreshold,
     unverified: identityEnts
       .filter((e) => e.type !== "image" && !isConfirmedEntity(e))
@@ -802,18 +1422,62 @@ export async function buildSummary(id: number): Promise<SummaryDTO | null> {
   };
 }
 
-export function summaryToMarkdown(s: SummaryDTO): string {
+export function summaryToMarkdown(
+  s: SummaryDTO,
+  mode: "standard" | "chronological" | "biographical" | "discourse" = "standard",
+): string {
   const L: string[] = [];
+  const modeTitle: Record<typeof mode, string> = {
+    standard: "التقرير الاستخباراتي القياسي الشامل",
+    chronological: "تقرير التسلسل الزمني الشامل (كل الأحداث والمنشورات وفق الزمن)",
+    biographical: "ملف السيرة الاستخباراتية والسرد التحليلي (نمط السِّيَر)",
+    discourse: "تقرير تحليل الخطاب والنصوص الكاملة والردود",
+  };
   L.push(
-    `# تقرير NEXUS OSINT الاستخباراتي`,
+    `# تقرير NEXUS OSINT — ${modeTitle[mode]}`,
     ``,
     `- **الهدف:** \`${s.target.seed}\` (${TYPE_LABELS[s.target.type] ?? s.target.type})`,
+    `- **نمط التقرير:** ${modeTitle[mode]}`,
     `- **تاريخ التقرير:** ${s.generatedAt}`,
     ``,
   );
   const sec = (title: string, rows: string[]) => {
     if (rows.length) L.push(`## ${title}`, ``, ...rows, ``);
   };
+
+  if (mode === "chronological") {
+    const evs = s.masterChronology ?? [];
+    L.push(
+      `> يعرض هذا النمط **كامل التقرير مرتَّباً زمنياً** من أقدم أثر موثّق للهدف حتى أحدث نشاط (${evs.length} حدثاً مؤرَّخاً).`,
+      ``,
+    );
+    let curYm = "";
+    for (const ev of evs) {
+      if (ev.yearMonth !== curYm) {
+        curYm = ev.yearMonth;
+        L.push(`## 🗓 المرحلة الزمنية: ${curYm}`, ``);
+      }
+      L.push(
+        `### [${ev.day} ${ev.timeUtc} UTC] — \`${ev.badgeAr}\` · ${ev.platform} (${ev.actor})`,
+        `- **الحدث:** ${ev.title}${ev.url ? ` — [الرابط الأصلي](${ev.url})` : ""}`,
+        ...(ev.targetHandle ? [`- **على من رد/تفاعل:** \`@${ev.targetHandle}\`${ev.parentText ? ` — نص الطرف الآخر: _«${ev.parentText.replace(/\n+/g, " ")}»_` : ""}`] : []),
+        ...(ev.whyAr ? [`- **لماذا / سياق الخطاب:** ${ev.whyAr}`] : []),
+        `- **النص الكامل / التفاصيل:**`,
+        `  > ${ev.fullText.replace(/\n/g, "\n  > ")}`,
+        ...(ev.cluesSummary.length ? [`- **القرائن والعناوين والأرقام المستخرجة:** ${ev.cluesSummary.join(" · ")}`] : []),
+        ``,
+      );
+    }
+    return L.join("\n");
+  }
+
+  if (mode === "biographical" && s.biographicalDossier) {
+    L.push(`> ${s.biographicalDossier.headlineAr}`, ``);
+    for (const ch of s.biographicalDossier.chapters) {
+      L.push(`## ${ch.title}`, ``, ch.summaryAr, ``, ...ch.bullets.map((b) => `- ${b}`), ``);
+    }
+  }
+
   L.push(`> حد الإثبات: ما يبلغ ${s.verifiedThreshold ?? 68}% فأعلى يُدرج «بيانات مثبتة»، وما دونه في قسم «غير مثبت».`, ``);
   sec(`البيانات المثبتة (≥ ${s.verifiedThreshold ?? 68}%)`, [
     ...s.target.names.map((n) => `- 🪪 اسم: ${n.value} _(صلة ${n.relevance})_`),
@@ -824,6 +1488,27 @@ export function summaryToMarkdown(s: SummaryDTO): string {
     ...s.target.phones.map((n) => `- ☎ هاتف: ${n.value} _(صلة ${n.relevance})_`),
     ...s.target.cryptos.map((c) => `- ₿ محفظة/Web3: \`${c.value}\` ${c.label ? `(${c.label})` : ""}`),
   ]);
+
+  if (s.discourseIntel?.utterances.length) {
+    sec(
+      `تحليل النصوص الكاملة والردود والمضامين (${s.discourseIntel.stats.totalTexts} نصاً · ${s.discourseIntel.stats.fullChars.toLocaleString("en")} حرف)`,
+      s.discourseIntel.utterances.slice(0, mode === "discourse" ? 80 : 25).flatMap((u, idx) => [
+        `### ${idx + 1}. [${u.platform} @${u.handle}] — ${u.interaction.kindAr}${u.when.iso ? ` · ${u.when.iso.slice(0, 16).replace("T", " ")} UTC (${u.when.dayOfWeekAr ?? ""})` : ""}`,
+        ...(u.interaction.targetHandle
+          ? [`- **على من رد/اقتبس:** \`@${u.interaction.targetHandle}\`${u.interaction.parentText ? ` — قال الطرف الآخر: _«${u.interaction.parentText.replace(/\n+/g, " ")}»_` : ""}`]
+          : []),
+        `- **لماذا / القصد الدلالي:** ${u.why.reasonAr} _(${u.why.sentimentAr})_`,
+        `- **ماذا قال (النص الكامل بلا اقتطاع):**`,
+        `  > ${u.fullText.replace(/\n/g, "\n  > ")}`,
+        ...(u.clues.addresses.length ? [`- **📍 عناوين ومواقع مذكورة:** ${u.clues.addresses.map((a) => `${a.kindAr}: ${a.value}`).join(" · ")}`] : []),
+        ...(u.clues.numbers.length ? [`- **🔢 أرقام ومبالغ وهواتف مذكورة:** ${u.clues.numbers.map((n) => `${n.label}: \`${n.value}\``).join(" · ")}`] : []),
+        ...(u.clues.contacts.length ? [`- **🔗 معرّفات وروابط مذكورة:** ${u.clues.contacts.map((c) => `${c.label ?? c.kind}: \`${c.value}\``).join(" · ")}`] : []),
+        ...(u.clues.disclosures.length ? [`- **🪪 إفصاحات ذاتية:** ${u.clues.disclosures.map((d) => `${d.label}: ${d.value}`).join(" · ")}`] : []),
+        ...(u.url ? [`- **المصدر:** ${u.url}`] : []),
+        ``,
+      ]),
+    );
+  }
 
   if (s.emailIntel?.length) {
     sec(

@@ -469,7 +469,19 @@ const telegramOsint: ModuleDef = {
     const subMatch = extra.replace(/\s+/g, "").match(/(\d+)/);
     const subscribers = subMatch ? Number(subMatch[1]) : null;
 
-    const messages: { id: string; text: string; at?: string; views?: string; forwardedFrom?: string; links: string[]; photo?: string }[] = [];
+    const messages: {
+      id: string;
+      text: string;
+      at?: string;
+      views?: string;
+      forwardedFrom?: string;
+      forwardedFromName?: string;
+      replyToAuthor?: string;
+      replyToText?: string;
+      replyToUrl?: string;
+      links: string[];
+      photo?: string;
+    }[] = [];
     const seenPostIds = new Set<string>();
     const forwardedHandles = new Map<string, number>();
 
@@ -483,18 +495,23 @@ const telegramOsint: ModuleDef = {
         seenPostIds.add(postId);
         const postNum = Number(postId.split("/")[1]);
         if (Number.isFinite(postNum) && (oldestNum === null || postNum < oldestNum)) oldestNum = postNum;
-        // إصلاح v3: الاحتفاظ بنص المنشور حتى 2000 حرف للتعدين الكامل (لا يقتطع الروابط/الهواتف بآخر المنشور)
-        // العنصر الداخلي وحده (الصنف نفسه مكرّر على الحاوية فكان النص يتضاعف)، وكل <br> سطر حقيقي كي لا تلتصق المعرّفات بالكلمات
+        // ترقية v5.0: الاحتفاظ بالنص الكامل للرسالة (حتى 8000 حرف) + استخراج سياق الرد والرسالة الموجّهة
         const body = msg.find(".js-message_text, .tgme_widget_message_text").filter((__, x) => $s(x).find(".tgme_widget_message_text").length === 0).first();
         body.find("br").replaceWith("\n");
         const text = undouble(body.text().replace(/[ \t]+/g, " ").replace(/ *\n */g, "\n").replace(/\n{3,}/g, "\n\n").trim());
         const at = msg.find("time").attr("datetime");
         const views = msg.find(".tgme_widget_message_views").text().trim();
-        const fwdHref = msg.find(".tgme_widget_message_forwarded_from_name").attr("href") || "";
+        const fwdEl = msg.find(".tgme_widget_message_forwarded_from_name").first();
+        const fwdHref = fwdEl.attr("href") || "";
+        const fwdName = fwdEl.text().trim() || undefined;
         const fwdHandle = classifyUrl(fwdHref)?.handle;
         if (fwdHandle && fwdHandle.toLowerCase() !== h.toLowerCase()) {
           forwardedHandles.set(fwdHandle, (forwardedHandles.get(fwdHandle) ?? 0) + 1);
         }
+        const replyEl = msg.find("a.tgme_widget_message_reply").first();
+        const replyToUrl = replyEl.attr("href") || undefined;
+        const replyToAuthor = replyEl.find(".tgme_widget_message_author_name").text().trim() || undefined;
+        const replyToText = replyEl.find(".tgme_widget_message_metatext, .js-message_reply_text").text().trim() || undefined;
         const style = msg.find(".tgme_widget_message_photo_wrap").first().attr("style") || "";
         const photo = style.match(/background-image:url\('([^']+)'\)/)?.[1];
         const links = msg
@@ -502,7 +519,19 @@ const telegramOsint: ModuleDef = {
           .map((__, a) => $s(a).attr("href") ?? "")
           .get()
           .filter((u) => /^https?:\/\//i.test(u));
-        messages.push({ id: postId, text: text.slice(0, 2000), at, views, forwardedFrom: fwdHandle, links, photo });
+        messages.push({
+          id: postId,
+          text: text.slice(0, 8000),
+          at,
+          views,
+          forwardedFrom: fwdHandle,
+          forwardedFromName: fwdName,
+          replyToAuthor,
+          replyToText: replyToText?.slice(0, 1500),
+          replyToUrl,
+          links,
+          photo,
+        });
       });
       return oldestNum !== null && oldestNum > 1 ? String(oldestNum) : null;
     };
@@ -597,7 +626,7 @@ const telegramOsint: ModuleDef = {
         public_stream_available: messages.length > 0,
         sampled_messages: messages.length,
         forwarded_sources: [...forwardedHandles.entries()].map(([handle, count]) => ({ handle, count })),
-        latest_messages: messages.slice(0, 60).map((m) => ({ ...m, text: m.text.slice(0, 600), url: `https://t.me/${m.id}` })),
+        latest_messages: messages.slice(0, 60).map((m) => ({ ...m, text: m.text.slice(0, 8000), url: `https://t.me/${m.id}` })),
         activity: activityProfile(messages.map((m) => m.at)),
         corroborated: allow,
       },
@@ -1025,9 +1054,9 @@ const fediverseOsint: ModuleDef = {
         created_at: acc.created_at,
         last_status_at: acc.last_status_at,
         profile_fields: fields,
-        recent_statuses: (Array.isArray(statuses?.data) ? statuses.data : []).slice(0, 10).map((s) => ({
+        recent_statuses: (Array.isArray(statuses?.data) ? statuses.data : []).slice(0, 15).map((s) => ({
           at: s.created_at,
-          text: s.content.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 280),
+          text: s.content.replace(/<br\s*\/?>/gi, "\n").replace(/<[^>]+>/g, " ").replace(/[ \t]+/g, " ").trim().slice(0, 6000),
           url: s.url,
           likes: s.favourites_count,
           boosts: s.reblogs_count,

@@ -3,6 +3,7 @@ import { gate } from "@/lib/authz";
 import { buildPir, buildPrintableReport, loadInvBundle, pirToMarkdown } from "@/lib/engine/report";
 import { buildFormalReport } from "@/lib/engine/report-full";
 import { pushTimeline } from "@/lib/engine/runner";
+import { FULL_REPORT_SPEC, REPORT_PRESETS, sanitizeReportSpec, type ReportMode } from "@/lib/report-spec";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 300;
@@ -20,7 +21,23 @@ export async function GET(req: Request, { params }: Ctx) {
     // ?embed=0 روابط المصدر · ?embed=inline تضمين داخل الخادم (من الذاكرة) · ?download=1 / ?autodownload=1 حفظ نسخة مستقلة من المتصفح
     const em = sp.get("embed");
     const mode = em === "0" ? "original" : em === "inline" ? "inline" : "linked";
-    const html = await buildFormalReport(id, { mode, maxEmbed: Math.min(400, Number(sp.get("max") ?? 300) || 300), inlineBudgetMs: 70_000 });
+    const presetId = sp.get("preset");
+    const reqMode = sp.get("reportMode") as ReportMode | null;
+    const reqOrder = sp.get("order") === "desc" ? "desc" : "asc";
+    let customSpec = presetId ? REPORT_PRESETS.find((p) => p.id === presetId)?.apply(FULL_REPORT_SPEC) : undefined;
+    if (reqMode) {
+      customSpec = sanitizeReportSpec({
+        ...(customSpec ?? FULL_REPORT_SPEC),
+        reportMode: reqMode,
+        chronologicalOrder: reqOrder,
+      });
+    }
+    const html = await buildFormalReport(id, {
+      mode,
+      spec: customSpec,
+      maxEmbed: Math.min(400, Number(sp.get("max") ?? 300) || 300),
+      inlineBudgetMs: 70_000,
+    });
     if (!html) return NextResponse.json({ error: "غير موجود" }, { status: 404 });
     return new NextResponse(html, {
       headers: {

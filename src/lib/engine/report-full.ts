@@ -12,7 +12,7 @@ import { MODULE_MAP } from "./registry";
 import { buildPir, buildWatermark, loadInvBundle } from "./report";
 import { buildSummary } from "./summary";
 import { loadMediaMap, mediaSrc, resizedMedia, warmMedia } from "./media-cache";
-import { categoryOf, FULL_REPORT_SPEC, IMAGE_WIDTH, type ReportSectionId, type ReportSpec } from "@/lib/report-spec";
+import { categoryOf, FULL_REPORT_SPEC, IMAGE_WIDTH, REPORT_MODES, type ReportSectionId, type ReportSpec } from "@/lib/report-spec";
 
 type Obj = Record<string, unknown>;
 
@@ -349,9 +349,9 @@ async function buildReportCore(id: number, o: ReportOpts): Promise<{ html: strin
         : `<img class="${cls}" src="${esc(u)}" referrerpolicy="no-referrer" alt="" onerror="this.style.display='none'">`;
 
   /* ---------- الأقسام ---------- */
-  const sections: { id: string; title: string; html: string }[] = [];
+  const sections: { key: ReportSectionId; id: string; title: string; html: string }[] = [];
   const add = (key: ReportSectionId, title: string, html: string) => {
-    if (on(key)) sections.push({ id: `s${sections.length + 1}`, title, html });
+    if (on(key)) sections.push({ key, id: `s${sections.length + 1}`, title, html });
   };
 
   // 1) الملخص التنفيذي
@@ -396,6 +396,204 @@ async function buildReportCore(id: number, o: ReportOpts): Promise<{ html: strin
         .map((para) => `<p class="anote">${esc(para).replace(/\n/g, "<br>")}</p>`)
         .join(""),
     );
+
+  // 1ب) ملف السيرة التحليلية والسرد الاستخباراتي (نمط السِّيَر — v5.0)
+  if (s?.biographicalDossier) {
+    const bio = s.biographicalDossier;
+    add(
+      "biography",
+      "ملف السيرة الاستخباراتية والسرد التحليلي (نمط السِّيَر)",
+      `<div class="note"><b>الخلاصة السيرية:</b> ${esc(bio.headlineAr)}${bio.activeSpanYears ? ` · <b>الامتداد الزمني النشط:</b> ~${bio.activeSpanYears} سنة` : ""}</div>
+      <div class="bio-chapters">${bio.chapters
+        .map(
+          (ch, idx) => `<div class="bio-ch">
+            <h3><span class="badge ok">${idx + 1}</span> ${esc(ch.title)}</h3>
+            <p class="bio-sum">${esc(ch.summaryAr)}</p>
+            ${ch.bullets.length ? `<ul>${ch.bullets.map((bl) => `<li>${esc(bl)}</li>`).join("")}</ul>` : ""}
+          </div>`,
+        )
+        .join("")}</div>`,
+    );
+  }
+
+  // 1ج) السرد الزمني الشامل لحياة وأحداث الهدف الرقمية (نمط التسلسل الزمني الشامل — v5.0)
+  if (s?.masterChronology?.length) {
+    const orderedChrono =
+      spec.chronologicalOrder === "desc"
+        ? [...s.masterChronology].sort((a, b2) => b2.ts - a.ts)
+        : [...s.masterChronology].sort((a, b2) => a.ts - b2.ts);
+    const byYm = new Map<string, typeof orderedChrono>();
+    for (const ev of orderedChrono) {
+      const list = byYm.get(ev.yearMonth) ?? [];
+      list.push(ev);
+      byYm.set(ev.yearMonth, list);
+    }
+    const catCls: Record<string, string> = {
+      account_created: "ok",
+      breach: "bad",
+      archive: "warn",
+      git_commit: "tech",
+      reply: "reply",
+      post: "post",
+      domain_infra: "tech",
+      media_exif: "warn",
+    };
+    add(
+      "chronology",
+      `التسلسل الزمني الشامل لحياة وأحداث الهدف (${orderedChrono.length} حدثاً · ${spec.chronologicalOrder === "desc" ? "من الأحدث للأقدم" : "من النشأة للأحدث"})`,
+      `<p class="mut">يجمع هذا السرد الزمني الموحّد كافة محطات الهدف المؤرّخة في خط واحد: تأسيس الحسابات، تسجيل النطاقات، اللقطات الأرشيفية، التسريبات وInfostealers، الالتزامات البرمجية، وكل منشور أو ردّ أو تعليق بنصّه الكامل وسياقه.</p>
+      <div class="chrono-wrap">${[...byYm.entries()]
+        .map(
+          ([ym, evs]) => `<div class="chrono-era"><div class="era-hd">🗓 المرحلة الزمنية: <b dir="ltr">${esc(ym)}</b> <span>(${evs.length} حدث)</span></div>
+          <div class="chrono-list">${evs
+            .map((ev) => {
+              const txtShown = spec.fullTextPosts ? ev.fullText : ev.fullText.slice(0, 420) + (ev.fullText.length > 420 ? "…" : "");
+              return `<div class="chrono-item c-${catCls[ev.category] ?? "post"}">
+                <div class="chrono-head">
+                  <span class="chrono-dt" dir="ltr">${esc(ev.day)} · ${esc(ev.timeUtc)} UTC</span>
+                  <span class="cbadge ${catCls[ev.category] ?? "post"}">${esc(ev.badgeAr)}</span>
+                  <b>${esc(ev.platform)}</b>
+                  <span dir="ltr" class="mono">${esc(ev.actor)}</span>
+                  ${ev.url && isUrl(ev.url) ? `<span class="ms-auto">${link(ev.url, "المصدر الأصلي ↗")}</span>` : ""}
+                </div>
+                <div class="chrono-title">${esc(ev.title)}</div>
+                ${
+                  spec.includeDiscourseAnalysis && (ev.targetHandle || ev.whyAr)
+                    ? `<div class="disc-ctx">
+                        ${ev.targetHandle ? `<div><b>على من رد/تفاعل:</b> <code dir="ltr">@${esc(ev.targetHandle)}</code>${ev.parentText ? ` — <span class="mut">نص الطرف الآخر: «${esc(ev.parentText.slice(0, 260))}${ev.parentText.length > 260 ? "…" : ""}»</span>` : ""}</div>` : ""}
+                        ${ev.whyAr ? `<div><b>لماذا / سياق الحدث:</b> ${esc(ev.whyAr)}</div>` : ""}
+                      </div>`
+                    : ""
+                }
+                <div class="chrono-body" dir="auto">${esc(txtShown).replace(/\n/g, "<br>")}</div>
+                ${
+                  spec.highlightClues && ev.cluesSummary.length
+                    ? `<div class="clue-row">${ev.cluesSummary.map((cl) => `<span class="clue-pill">${esc(cl)}</span>`).join("")}</div>`
+                    : ""
+                }
+              </div>`;
+            })
+            .join("")}</div></div>`,
+        )
+        .join("")}</div>`,
+    );
+  }
+
+  // 1د) استخبارات البريد الإلكتروني والمنصات المسجّلة والتسريبات (v5.0)
+  if ((s?.emailIntel?.length ?? 0) > 0 || (s?.breachIntel?.length ?? 0) > 0 || (s?.extractedIntel?.gitAuthors?.length ?? 0) > 0) {
+    const emHtml = s?.emailIntel?.length
+      ? `<h3>المنصات والخدمات المسجّل بها البريد الإلكتروني (${s.emailIntel.length})</h3>
+        ${s.emailIntel
+          .map(
+            (em) => `<div class="rec"><div class="ch"><b dir="ltr">${esc(em.email)}</b> <span class="mut">(${esc(em.provider ?? "مزوّد غير محدد")} · فُحصت ${em.checkedSites} خدمة · مسجّل في <b>${em.registeredSites.length}</b> منصة)</span></div>
+            ${
+              em.registeredSites.length
+                ? `<table class="dt"><thead><tr><th>#</th><th>المنصة</th><th>التصنيف</th><th>المعرّف / الاسم</th><th>ملاحظة / الرابط</th></tr></thead><tbody>${em.registeredSites
+                    .map(
+                      (rs, idx) =>
+                        `<tr><td>${idx + 1}</td><td><b>${esc(rs.site)}</b></td><td>${esc(rs.category ?? "—")}</td><td dir="ltr">${esc([rs.username ? `@${rs.username}` : "", rs.displayName ?? ""].filter(Boolean).join(" · ") || "—")}</td><td>${rs.url && isUrl(rs.url) ? link(rs.url, "فتح الملف ↗") : ""} ${esc(rs.note ?? "")}</td></tr>`,
+                    )
+                    .join("")}</tbody></table>`
+                : `<p class="mut sm">لم تُكتشف منصات مسجّلة مباشرة لهذا البريد.</p>`
+            }</div>`,
+          )
+          .join("")}`
+      : "";
+    const brHtml = s?.breachIntel?.length
+      ? `<h3>التسريبات وقواعد البيانات المخترقة وبرمجيات سرقة البيانات (${s.breachIntel.length})</h3>
+        ${s.breachIntel
+          .map(
+            (br) => `<div class="card ${br.infostealerCompromised ? "warn" : "ok"}" style="margin-bottom:8px">
+              <div><b dir="ltr">${esc(br.target)}</b> — ${br.infostealerCompromised ? `<span class="cbadge bad">🚨 إصابة مؤكّدة ببرمجية سارقة Infostealer (${br.totalUserServices} خدمة متأثرة)</span>` : `<span class="cbadge warn">تسريب قواعد بيانات</span>`}</div>
+              <table class="kv">
+                ${br.stealerSamples.map((sm) => `<tr><th>تفاصيل الإصابة</th><td>تاريخ الإصابة: <b dir="ltr">${esc(sm.date ?? "—")}</b>${sm.os ? ` · نظام التشغيل: ${esc(sm.os)}` : ""}${sm.ip ? ` · IP: <code dir="ltr">${esc(sm.ip)}</code>` : ""}${sm.topPasswords?.length ? ` · كلمات مرور مقنّعة: <code dir="ltr">${esc(sm.topPasswords.join(", "))}</code>` : ""}</td></tr>`).join("")}
+                ${br.leakcheckCount > 0 ? `<tr><th>سجلات LeakCheck</th><td><b>${br.leakcheckCount}</b> سجل · الحقول المكشوفة: ${esc(br.leakcheckFields.join("، ") || "—")} · المصادر: ${esc(br.leakcheckSources.map((x) => `${x.name ?? ""}${x.date ? ` (${x.date})` : ""}`).join("، "))}</td></tr>` : ""}
+                ${br.xonBreaches.length ? `<tr><th>قواعد البيانات المسرّبة</th><td>${br.xonBreaches.map((x) => `<b>${esc(x.name)}</b>${x.date ? ` (${esc(x.date)})` : ""}`).join(" · ")}</td></tr>` : ""}
+              </table>
+            </div>`,
+          )
+          .join("")}`
+      : "";
+    const gitHtml = s?.extractedIntel?.gitAuthors?.length
+      ? `<h3>البريد والأسماء الحقيقية المستخرجة من التزامات البرمجة (Git .patch)</h3>
+        <table class="dt"><thead><tr><th>#</th><th>حساب GitHub</th><th>الاسم في Git</th><th>البريد الإلكتروني</th><th>عدد الالتزامات</th></tr></thead><tbody>${s.extractedIntel.gitAuthors
+          .map((g, idx) => `<tr><td>${idx + 1}</td><td dir="ltr">@${esc(g.user)}</td><td>${esc(g.name || "—")}</td><td dir="ltr"><b>${esc(g.email)}</b></td><td>${g.commits}</td></tr>`)
+          .join("")}</tbody></table>`
+      : "";
+    add("email_breach", "استخبارات البريد والمنصات المسجّلة والتسريبات الأمنية", `${emHtml}${brHtml}${gitHtml}`);
+  }
+
+  // 1هـ) تحليل الخطاب والنصوص الكاملة والردود (ماذا قال · متى · على من رد · لماذا · ماذا ذكر — v5.0)
+  if (s?.discourseIntel?.utterances.length) {
+    const di = s.discourseIntel;
+    const listU = spec.maxItemsPerList ? di.utterances.slice(0, Math.max(20, spec.maxItemsPerList * 2)) : di.utterances;
+    add(
+      "discourse",
+      `تحليل الخطاب والنصوص الكاملة والردود (${di.stats.totalTexts} نصاً · ${di.stats.fullChars.toLocaleString("en")} حرف)`,
+      `<p class="mut">تفكيك جنائي شامل لكل نص ومنشور وردّ وتعليق ومقال خاص بالهدف دون اقتطاع، يجيب عن الأسئلة الخمسة: <b>ماذا قال؟</b> · <b>متى؟</b> · <b>على من رد أو اقتبس؟</b> · <b>لماذا؟</b> · <b>وهل ذكر عنواناً أو موقعاً أو رقماً أو وسيلة تواصل؟</b></p>
+      <div class="kpis">
+        <div class="kpi"><b>${di.stats.totalTexts}</b><span>إجمالي النصوص المحلّلة</span></div>
+        <div class="kpi"><b>${di.stats.fullChars.toLocaleString("en")}</b><span>إجمالي الأحرف الكاملة</span></div>
+        <div class="kpi"><b>${di.stats.repliesCount + di.stats.quotesCount}</b><span>ردود وتعليقات واقتباسات</span></div>
+        <div class="kpi"><b>${di.stats.withAddressesCount + di.stats.withNumbersCount}</b><span>نصوص تحوي عناوين/أرقام</span></div>
+      </div>
+      ${
+        di.stats.allExtractedAddresses.length || di.stats.allExtractedNumbers.length || di.stats.topRepliedHandles.length
+          ? `<table class="kv">
+              ${di.stats.topRepliedHandles.length ? `<tr><th>أكثر من ردّ عليهم أو حاورهم</th><td>${di.stats.topRepliedHandles.map((r) => `<code dir="ltr">@${esc(r.handle)}</code> (${esc(r.platform)} · ${r.count}×)`).join(" · ")}</td></tr>` : ""}
+              ${di.stats.topIntents.length ? `<tr><th>توزيع مقاصد الخطاب</th><td>${di.stats.topIntents.map((i) => `${esc(i.intentAr)} (<b>${i.count}</b>)`).join(" · ")}</td></tr>` : ""}
+              ${di.stats.deviceClients.length ? `<tr><th>الأجهزة والتطبيقات المستخدمة</th><td>${di.stats.deviceClients.map((d) => `<code>${esc(d.client)}</code> (${d.count}×)`).join(" · ")}</td></tr>` : ""}
+              ${di.stats.allExtractedAddresses.length ? `<tr><th>📍 كل العناوين والمواقع المذكورة نصاً</th><td>${di.stats.allExtractedAddresses.map((a) => `<span class="clue-pill addr">${esc(a)}</span>`).join(" ")}</td></tr>` : ""}
+              ${di.stats.allExtractedNumbers.length ? `<tr><th>🔢 كل الأرقام والهواتف والمبالغ المذكورة</th><td>${di.stats.allExtractedNumbers.map((n) => `<span class="clue-pill num">${esc(n)}</span>`).join(" ")}</td></tr>` : ""}
+            </table>`
+          : ""
+      }
+      <h3>السجل التفصيلي الكامل للمنشورات والردود (${listU.length})</h3>
+      <div class="utt-list">${listU
+        .map((u, idx) => {
+          const txtShown = spec.fullTextPosts ? u.fullText : u.fullText.slice(0, 450) + (u.fullText.length > 450 ? "…" : "");
+          return `<div class="utt-card">
+            <div class="utt-hd">
+              <span class="utt-no">#${idx + 1}</span>
+              <span class="cbadge ${u.interaction.kind === "reply" || u.interaction.kind === "comment" ? "reply" : u.interaction.kind === "quote" ? "warn" : "post"}">${esc(u.interaction.kindAr)}</span>
+              <b>${esc(u.platform)}</b>
+              <code dir="ltr">@${esc(u.handle)}</code>
+              ${u.when.iso ? `<span class="mut" dir="ltr">🕒 ${esc(u.when.iso.slice(0, 16).replace("T", " "))} UTC${u.when.dayOfWeekAr ? ` (${esc(u.when.dayOfWeekAr)} · ${esc(u.when.timeBucketAr ?? "")})` : ""}</span>` : ""}
+              ${u.deviceClient ? `<span class="mut">📱 ${esc(u.deviceClient)}</span>` : ""}
+              ${u.url && isUrl(u.url) ? `<span class="ms-auto">${link(u.url, "الرابط الأصلي ↗")}</span>` : ""}
+            </div>
+            ${
+              spec.includeDiscourseAnalysis
+                ? `<table class="kv utt-meta">
+                    ${
+                      u.interaction.targetHandle
+                        ? `<tr><th>على من رد / تفاعل؟</th><td><b dir="ltr">@${esc(u.interaction.targetHandle)}</b>${u.interaction.targetName ? ` (${esc(u.interaction.targetName)})` : ""}${u.interaction.parentUrl && isUrl(u.interaction.parentUrl) ? ` · ${link(u.interaction.parentUrl, "منشور الطرف الآخر ↗")}` : ""}${u.interaction.parentText ? `<div class="parent-quote">«${esc(u.interaction.parentText)}»</div>` : ""}</td></tr>`
+                        : u.interaction.mentionedHandles.length
+                          ? `<tr><th>حسابات أشار إليها (@)</th><td dir="ltr">${u.interaction.mentionedHandles.map((m) => `<code>@${esc(m)}</code>`).join(" ")}</td></tr>`
+                          : ""
+                    }
+                    <tr><th>لماذا؟ (السياق والقصد)</th><td><b>${esc(u.why.intentAr)}</b> (${esc(u.why.sentimentAr)}) — ${esc(u.why.reasonAr)}</td></tr>
+                    ${u.when.mentionedDates.length ? `<tr><th>إشارات زمنية داخل النص</th><td>${u.when.mentionedDates.map((d) => `<span class="clue-pill">${esc(d)}</span>`).join(" ")}</td></tr>` : ""}
+                  </table>`
+                : ""
+            }
+            <div class="utt-text" dir="auto">${esc(txtShown).replace(/\n/g, "<br>")}</div>
+            ${u.altTexts.length ? `<div class="mut sm">🖼 وصف الصورة المرفقة (Alt): ${esc(u.altTexts.join(" | "))}</div>` : ""}
+            ${
+              spec.highlightClues && u.clues.totalCount > 0
+                ? `<div class="clue-row">
+                    ${u.clues.addresses.map((a) => `<span class="clue-pill addr">📍 ${esc(a.kindAr)}: ${esc(a.value)}</span>`).join("")}
+                    ${u.clues.numbers.map((n) => `<span class="clue-pill num">🔢 ${esc(n.label)}: ${esc(n.value)}</span>`).join("")}
+                    ${u.clues.contacts.map((c) => `<span class="clue-pill">🔗 ${esc(c.label ?? c.kind)}: ${esc(c.value)}</span>`).join("")}
+                    ${u.clues.disclosures.map((d) => `<span class="clue-pill ok">🪪 ${esc(d.label)}: ${esc(d.value)}</span>`).join("")}
+                  </div>`
+                : ""
+            }
+          </div>`;
+        })
+        .join("")}</div>`,
+    );
+  }
 
   // 2) النطاق والمنهجية
   add("scope", 
@@ -833,6 +1031,29 @@ async function buildReportCore(id: number, o: ReportOpts): Promise<{ html: strin
       .join("")}</div>`,
   );
 
+  /* ---------- إعادة ترتيب الأقسام وفق نمط التقرير المختار (v5.0) ---------- */
+  const modePriority: Partial<Record<ReportSpec["reportMode"], ReportSectionId[]>> = {
+    chronological: ["chronology", "summary", "notes", "discourse", "verified", "accounts", "email_breach", "media", "archive"],
+    biographical: ["biography", "notes", "verified", "accounts", "bios", "email_breach", "discourse", "chronology", "connections", "media"],
+    discourse: ["discourse", "summary", "notes", "content", "verified", "bios", "accounts"],
+    executive: ["summary", "biography", "notes", "verified", "accounts", "email_breach", "discourse", "media"],
+  };
+  const prio = modePriority[spec.reportMode];
+  if (prio) {
+    sections.sort((a, b2) => {
+      const ia = prio.indexOf(a.key);
+      const ib = prio.indexOf(b2.key);
+      if (ia >= 0 && ib >= 0) return ia - ib;
+      if (ia >= 0) return -1;
+      if (ib >= 0) return 1;
+      return 0;
+    });
+    sections.forEach((secItem, idx) => {
+      secItem.id = `s${idx + 1}`;
+    });
+  }
+  const modeMeta = REPORT_MODES.find((m) => m.id === spec.reportMode) ?? REPORT_MODES[0];
+
   /* ---------- التجميع ---------- */
   const logoTeam = `<img src="${ABUNAWAF_LOGO_DATA_URI}" alt="${TEAM_NAME}">`;
   const logoTool = NEXUS_LOGO_SVG.replace("<svg ", '<svg class="nx" ').replace(/id="nxg"/g, 'id="nxg1"').replace(/url\(#nxg\)/g, "url(#nxg1)");
@@ -841,9 +1062,10 @@ async function buildReportCore(id: number, o: ReportOpts): Promise<{ html: strin
   const cover = `<section class="cover">
     <div class="brandrow"><div class="team">${logoTeam}<div><div class="tn">${TEAM_NAME}</div><div class="td">${TEAM_DEPT}</div><div class="ts" dir="ltr">${TEAM_SITE}</div></div></div>
     <div class="tool">${logoTool}<div><div class="tn" dir="ltr">${TOOL_NAME}</div><div class="td">${TOOL_TAGLINE}</div></div></div></div>
-    <div class="ctitle">${spec.classification ? `<div class="cls">${esc(spec.classification)}</div>` : ""}<h1>${esc(spec.title || "تقرير استخباراتي من المصادر المفتوحة")}</h1><div class="sub">${o.spec ? "تقرير مخصّص" : "التقرير الكامل والمفصّل"} — تحقيق رقم ${id}</div></div>
+    <div class="ctitle">${spec.classification ? `<div class="cls">${esc(spec.classification)}</div>` : ""}<h1>${esc(spec.title || "تقرير استخباراتي من المصادر المفتوحة")}</h1><div class="sub">${esc(modeMeta.icon)} ${esc(modeMeta.label)} — تحقيق رقم ${id}</div></div>
     <table class="meta">
       <tr><th>الرقم المرجعي</th><td dir="ltr">${ref}</td></tr>
+      <tr><th>نمط هيكلة التقرير</th><td><b>${esc(modeMeta.icon)} ${esc(modeMeta.label)}</b> — <span class="mut">${esc(modeMeta.desc)}</span></td></tr>
       <tr><th>الأهداف</th><td dir="ltr">${seeds.map((e) => esc(e.value)).join("<br>") || esc(b.inv.seed)}</td></tr>
       ${spec.recipient ? `<tr><th>مقدَّم إلى</th><td>${esc(spec.recipient)}</td></tr>` : ""}
       <tr><th>مقدَّم من</th><td>${TEAM_NAME} — ${TEAM_DEPT} — <span dir="ltr">${TEAM_SITE}</span></td></tr>
@@ -912,6 +1134,33 @@ hr.thin{border:0;border-top:1px dashed #cbd5e1;margin:3px 0}
 .log{font-family:monospace;font-size:9.5px;direction:ltr;text-align:left;white-space:pre-wrap;word-break:break-word}.log .warn{color:#b45309}.log .error{color:#b91c1c}.log span{color:#64748b}
 tr.ign td{opacity:.5;text-decoration:line-through}
 .anote{background:#f8fafc;border-inline-start:4px solid #0b3b5c;padding:8px 12px;margin:6px 0;white-space:normal}
+.ms-auto{margin-inline-start:auto}
+.bio-chapters{display:flex;flex-direction:column;gap:10px;margin-top:8px}
+.bio-ch{border:1px solid #cbd5e1;border-inline-start:4px solid #0e7490;border-radius:8px;padding:10px 14px;background:#f8fafc;page-break-inside:avoid}
+.bio-ch h3{margin-top:0;color:#0b3b5c}.bio-sum{margin:4px 0 8px;color:#1e293b;font-weight:500}
+.chrono-wrap{display:flex;flex-direction:column;gap:12px;margin-top:8px}
+.chrono-era{border-inline-start:3px solid #0e7490;padding-inline-start:12px}
+.era-hd{font-size:13px;font-weight:bold;color:#0b3b5c;background:#ecfeff;padding:4px 10px;border-radius:6px;margin-bottom:8px;display:inline-block}
+.chrono-list{display:flex;flex-direction:column;gap:8px}
+.chrono-item{border:1px solid #cbd5e1;border-radius:8px;padding:8px 10px;background:#fff;page-break-inside:avoid}
+.chrono-item.c-ok{border-inline-start:4px solid #059669}.chrono-item.c-bad{border-inline-start:4px solid #dc2626;background:#fffafa}.chrono-item.c-reply{border-inline-start:4px solid #7c3aed}.chrono-item.c-tech{border-inline-start:4px solid #0284c7}.chrono-item.c-warn{border-inline-start:4px solid #d97706}
+.chrono-head,.utt-hd{display:flex;flex-wrap:wrap;align-items:center;gap:6px;font-size:10.5px;border-bottom:1px solid #f1f5f9;padding-bottom:4px;margin-bottom:5px}
+.chrono-dt{font-family:monospace;font-weight:bold;color:#0b3b5c;background:#f1f5f9;padding:1px 6px;border-radius:4px}
+.chrono-title{font-weight:bold;color:#0f172a;margin-bottom:4px;font-size:12px}
+.chrono-body,.utt-text{background:#f8fafc;border:1px solid #e2e8f0;border-radius:6px;padding:6px 9px;white-space:normal;word-break:break-word;line-height:1.7;font-size:11.5px;margin:4px 0}
+.disc-ctx{background:#f5f3ff;border-inline-start:3px solid #7c3aed;padding:4px 8px;border-radius:4px;font-size:10.5px;margin:4px 0}
+.cbadge{display:inline-block;padding:1px 7px;border-radius:4px;font-size:9.5px;font-weight:bold}
+.cbadge.ok{background:#d1fae5;color:#065f46}.cbadge.bad{background:#fee2e2;color:#991b1b}.cbadge.warn{background:#fef3c7;color:#92400e}.cbadge.reply{background:#ede9fe;color:#5b21b6}.cbadge.tech{background:#e0f2fe;color:#075985}.cbadge.post{background:#f1f5f9;color:#334155}
+.utt-list{display:flex;flex-direction:column;gap:9px;margin-top:8px}
+.utt-card{border:1px solid #cbd5e1;border-radius:8px;padding:8px 10px;background:#fff;page-break-inside:avoid}
+.utt-no{font-family:monospace;font-weight:bold;color:#0e7490}
+.utt-meta th{width:18%}
+.parent-quote{margin-top:3px;padding:4px 8px;background:#f1f5f9;border-inline-start:3px solid #94a3b8;color:#475569;font-size:10.5px;border-radius:4px}
+.clue-row{display:flex;flex-wrap:wrap;gap:4px;margin-top:5px}
+.clue-pill{display:inline-block;padding:1px 7px;border-radius:999px;font-size:9.5px;background:#f1f5f9;border:1px solid #cbd5e1;color:#1e293b}
+.clue-pill.addr{background:#ecfdf5;border-color:#6ee7b7;color:#065f46;font-weight:bold}
+.clue-pill.num{background:#eff6ff;border-color:#93c5fd;color:#1e40af;font-weight:bold}
+.clue-pill.ok{background:#fefce8;border-color:#fde047;color:#854d0e}
 ${mode === "pdf" ? `body{background:#fff}.wrap{box-shadow:none;max-width:none}.content{padding:4px 2px}a{color:#0e4f73;text-decoration:none}.cover{min-height:${spec.paper === "A3" ? "330mm" : "226mm"};page-break-after:auto}.toc{page-break-after:auto}${spec.landscape ? ".cover{min-height:0;gap:6px;padding:4px 0}.ctitle{margin:6px 0}.ctitle h1{font-size:22px;margin:4px 0}table.meta{font-size:11px}table.meta th,table.meta td{padding:2px 8px}.team img{height:60px}.nx{height:52px;width:52px}.brandrow{padding-bottom:6px}.disc{margin-top:6px}" : ""}` : ""}
 .toc ol.pg{columns:1}.toc ol.pg li{display:flex;align-items:baseline;gap:6px;padding:2px 0}.toc ol.pg .dots{flex:1;border-bottom:1px dotted #94a3b8}
 .end{text-align:center;margin-top:24px;color:#475569;font-weight:bold}

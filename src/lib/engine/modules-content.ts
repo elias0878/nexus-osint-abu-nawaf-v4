@@ -559,6 +559,147 @@ const webContent: ModuleDef = {
       }
     }
 
+    // 4.5) ترقية v5.0: استخبارات WordPress REST API العامة (WordPress.com + المواقع المستضافة ذاتياً /wp-json/wp/v2)
+    // تكشف النصوص الكاملة للمقالات، حسابات الكتّاب ومعرّفاتهم الحقيقية (slug)، وصور Gravatar، والتعليقات والردود!
+    type WpIntel = {
+      api_type: "wordpress.com" | "wp-json";
+      users: { id?: number; slug?: string; name?: string; description?: string; url?: string; avatar?: string }[];
+      comments: { id?: number; author_name?: string; author_url?: string; date?: string; post?: number; parent?: number; text: string }[];
+      posts_fetched: number;
+    };
+    let wpIntel: WpIntel | null = null;
+    try {
+      const uObj = new URL(c.url || url);
+      const host = uObj.hostname.toLowerCase();
+      const isCorporateVendorHost =
+        !host.endsWith(".wordpress.com") &&
+        /(?:^|\.)(?:automattic\.com|wordpress\.(?:com|org)|wp\.com|w\.org|cloudflare\.com|w3\.org|creativecommons\.org|schema\.org|github\.blog|mozilla\.org|google\.com|apple\.com|microsoft\.com)$/i.test(host);
+      const stripHtml = (s: string) =>
+        s
+          .replace(/<br\s*\/?>/gi, "\n")
+          .replace(/<\/p>/gi, "\n\n")
+          .replace(/<[^>]+>/g, " ")
+          .replace(/[ \t]+/g, " ")
+          .replace(/\n{3,}/g, "\n\n")
+          .trim();
+      if (isCorporateVendorHost) {
+        c.posts = [];
+      } else if (host.endsWith(".wordpress.com") && !/^(?:www|en|ar|public-api|developer|vip|support|learn)\.wordpress\.com$/.test(host)) {
+        const wpCom = await http(`https://public-api.wordpress.com/rest/v1.1/sites/${encodeURIComponent(host)}/posts/?number=20`, {
+          timeout: 9000,
+          signal: ctx.signal,
+          maxBytes: 2_000_000,
+        }).catch(() => null);
+        if (wpCom?.ok && wpCom.text.trim().startsWith("{")) {
+          const parsed = JSON.parse(wpCom.text) as {
+            posts?: {
+              ID?: number;
+              URL?: string;
+              date?: string;
+              title?: string;
+              content?: string;
+              author?: { login?: string; name?: string; URL?: string; avatar_URL?: string };
+              featured_image?: string;
+            }[];
+          };
+          const wpUsers = new Map<string, { slug?: string; name?: string; url?: string; avatar?: string }>();
+          for (const wp of parsed.posts ?? []) {
+            const fullTxt = stripHtml(wp.content ?? "");
+            if (fullTxt || wp.title) {
+              c.posts.push({
+                id: wp.ID ? String(wp.ID) : undefined,
+                url: wp.URL,
+                title: stripHtml(wp.title ?? ""),
+                text: fullTxt.slice(0, 10_000),
+                at: wp.date ?? null,
+                author: wp.author?.name || wp.author?.login,
+                media: wp.featured_image ? [wp.featured_image] : undefined,
+                source: "wordpress.com-api",
+              });
+            }
+            if (wp.author?.login) {
+              wpUsers.set(wp.author.login, {
+                slug: wp.author.login,
+                name: wp.author.name,
+                url: wp.author.URL,
+                avatar: wp.author.avatar_URL,
+              });
+            }
+          }
+          if (parsed.posts?.length) {
+            wpIntel = { api_type: "wordpress.com", users: [...wpUsers.values()], comments: [], posts_fetched: parsed.posts.length };
+          }
+        }
+      } else if (/wp-content|wp-includes|wordpress|wp-json/i.test(rawHtml || c.generator)) {
+        const originBase = uObj.origin;
+        const [wpPostsRes, wpUsersRes, wpCommentsRes] = await Promise.all([
+          http(`${originBase}/wp-json/wp/v2/posts?per_page=15`, { timeout: 8500, signal: ctx.signal, maxBytes: 2_000_000 }).catch(() => null),
+          http(`${originBase}/wp-json/wp/v2/users?per_page=10`, { timeout: 7500, signal: ctx.signal, maxBytes: 500_000 }).catch(() => null),
+          http(`${originBase}/wp-json/wp/v2/comments?per_page=15`, { timeout: 7500, signal: ctx.signal, maxBytes: 700_000 }).catch(() => null),
+        ]);
+        const users: WpIntel["users"] = [];
+        const comments: WpIntel["comments"] = [];
+        let postsFetched = 0;
+        if (wpUsersRes?.ok && wpUsersRes.text.trim().startsWith("[")) {
+          for (const wu of JSON.parse(wpUsersRes.text) as Record<string, unknown>[]) {
+            const avs = (wu.avatar_urls ?? {}) as Record<string, string>;
+            users.push({
+              id: typeof wu.id === "number" ? wu.id : undefined,
+              slug: typeof wu.slug === "string" ? wu.slug : undefined,
+              name: typeof wu.name === "string" ? wu.name : undefined,
+              description: typeof wu.description === "string" ? wu.description.slice(0, 1000) : undefined,
+              url: typeof wu.url === "string" ? wu.url : undefined,
+              avatar: avs["96"] || avs["48"],
+            });
+          }
+        }
+        if (wpPostsRes?.ok && wpPostsRes.text.trim().startsWith("[")) {
+          const arr = JSON.parse(wpPostsRes.text) as Record<string, unknown>[];
+          postsFetched = arr.length;
+          for (const wp of arr) {
+            const title = stripHtml(String((wp.title as { rendered?: string })?.rendered ?? ""));
+            const content = stripHtml(String((wp.content as { rendered?: string })?.rendered ?? ""));
+            const authorUser = users.find((u) => u.id === wp.author);
+            c.posts.push({
+              id: wp.id ? String(wp.id) : undefined,
+              url: typeof wp.link === "string" ? wp.link : undefined,
+              title,
+              text: content.slice(0, 10_000),
+              at: typeof wp.date_gmt === "string" ? `${wp.date_gmt}Z` : typeof wp.date === "string" ? wp.date : null,
+              author: authorUser?.name || authorUser?.slug,
+              source: "wp-json",
+            });
+          }
+        }
+        if (wpCommentsRes?.ok && wpCommentsRes.text.trim().startsWith("[")) {
+          for (const cm of JSON.parse(wpCommentsRes.text) as Record<string, unknown>[]) {
+            comments.push({
+              id: typeof cm.id === "number" ? cm.id : undefined,
+              author_name: typeof cm.author_name === "string" ? cm.author_name : undefined,
+              author_url: typeof cm.author_url === "string" ? cm.author_url : undefined,
+              date: typeof cm.date_gmt === "string" ? `${cm.date_gmt}Z` : typeof cm.date === "string" ? cm.date : undefined,
+              post: typeof cm.post === "number" ? cm.post : undefined,
+              parent: typeof cm.parent === "number" ? cm.parent : undefined,
+              text: stripHtml(String((cm.content as { rendered?: string })?.rendered ?? "")).slice(0, 4000),
+            });
+          }
+        }
+        if (users.length || postsFetched || comments.length) {
+          wpIntel = { api_type: "wp-json", users, comments, posts_fetched: postsFetched };
+        }
+      }
+    } catch {
+      /* ignore JSON/URL errors */
+    }
+
+    // 4.6) استخراج التعليقات البرمجية المخفية في HTML (<!-- ... -->) التي قد تحوي أسماء مطورين أو مسارات أو ملاحظات
+    const htmlDeveloperComments = rawHtml
+      ? [...rawHtml.matchAll(/<!--([\s\S]{8,600}?)-->/g)]
+          .map((m) => m[1].replace(/\s+/g, " ").trim())
+          .filter((t) => !/^\[if |^google|^cloudflare|^wp-|^yoast|^elementor|^end /i.test(t) && /[A-Za-z\u0600-\u06FF]{4,}/.test(t))
+          .slice(0, 12)
+      : [];
+
     // 5) البيانات الوصفية لأول 3 مستندات مرتبطة (metagoofil)
     const docs = c.documents.length
       ? await pool(c.documents.slice(0, 3), 3, (d) =>
@@ -635,6 +776,16 @@ const webContent: ModuleDef = {
       for (const m of minedCandidates(d.text_excerpt ?? "", "استُخرج من نص مستند مرتبط", 56))
         cands.push({ ...m, data: { doc: d.url } });
     }
+    if (ownSite && wpIntel?.users.length) {
+      for (const wu of wpIntel.users.slice(0, 3)) {
+        if (wu.slug && wu.slug.length >= 4 && !/^(admin|user|editor|author|wordpress)$/i.test(wu.slug)) {
+          cands.push({ type: "username", value: wu.slug, relation: "معرّف الكاتب في WordPress API", confidence: 80, origin: "self", corroborated: true });
+        }
+        if (wu.name && looksLikeRealName(wu.name)) {
+          cands.push({ type: "name", value: wu.name, relation: "اسم الكاتب في WordPress API", confidence: 82, origin: "self", corroborated: true });
+        }
+      }
+    }
     const dates = posts.map((p) => p.at).filter(Boolean);
 
     return ok(
@@ -651,13 +802,15 @@ const webContent: ModuleDef = {
         modified: c.modified,
         generator: c.generator,
         word_count: c.word_count,
-        headings: c.headings.slice(0, 20),
-        main_text: c.main_text.slice(0, 6000),
+        headings: c.headings.slice(0, 25),
+        main_text: c.main_text.slice(0, 15_000),
         profile: c.profile,
         posts: posts
           .slice(0, 40)
-          .map((p) => ({ ...p, text: p.text.slice(0, 1200) })),
+          .map((p) => ({ ...p, text: p.text.slice(0, 8000) })),
         posts_count: posts.length,
+        wordpress_intel: wpIntel,
+        html_developer_comments: htmlDeveloperComments.length ? htmlDeveloperComments : undefined,
         media: c.media.slice(0, 40).map((m) => ({
           kind: m.kind,
           url: m.src,

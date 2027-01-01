@@ -13,7 +13,8 @@ import { ACCOUNT_TYPES, ENTITY_TYPES, TYPE_COLORS, TYPE_ICONS, TYPE_LABELS, enti
 import { DEFAULT_VERIFIED_THRESHOLD, isLiveStatus, isVerifiedEntity, type EntityDTO, type InvestigationDetail, type ResultDTO } from "@/lib/types";
 import Graph from "@/components/Graph";
 import { AliasesPanel, ArchivePanel, ConnectionsPanel } from "@/components/IntelPanels";
-import type { AliasRow, ArchiveProfileRow, BreachIntelItem, ConnectionItem, ConnectionsSummary, EmailIntelItem, ExtractedIntelSummary } from "@/lib/intel-types";
+import type { AliasRow, ArchiveProfileRow, BiographicalDossierDTO, BreachIntelItem, ChronoEventDTO, ConnectionItem, ConnectionsSummary, DiscourseIntelSummary, EmailIntelItem, ExtractedIntelSummary } from "@/lib/intel-types";
+import { DiscourseAndChronoPanels } from "@/components/DiscourseAndChronoPanels";
 import RunModal from "@/components/RunModal";
 import ReportBuilder from "@/components/ReportBuilder";
 import { categoryOf, type ReportCategory } from "@/lib/report-spec";
@@ -70,6 +71,9 @@ interface SummaryT {
   emailIntel?: EmailIntelItem[];
   breachIntel?: BreachIntelItem[];
   extractedIntel?: ExtractedIntelSummary;
+  discourseIntel?: DiscourseIntelSummary;
+  masterChronology?: ChronoEventDTO[];
+  biographicalDossier?: BiographicalDossierDTO;
 }
 
 const rel = (e: EntityDTO) => Number(e.data?.relevance ?? e.confidence);
@@ -1191,6 +1195,13 @@ export default function InvestigationPage() {
                     </div>
                   )}
 
+                  <DiscourseAndChronoPanels
+                    invId={id}
+                    discourse={summary.discourseIntel}
+                    chronology={summary.masterChronology}
+                    biography={summary.biographicalDossier}
+                  />
+
                   {((summary.extractedIntel?.gitAuthors?.length ?? 0) > 0 ||
                     (summary.extractedIntel?.facts?.length ?? 0) > 0 ||
                     (summary.extractedIntel?.recentPosts?.length ?? 0) > 0) && (
@@ -1256,7 +1267,13 @@ export default function InvestigationPage() {
                                       )}
                                     </span>
                                   </div>
-                                  <div className="mt-1 line-clamp-3 leading-relaxed text-slate-200" dir="auto">
+                                  {p.replyTo && (
+                                    <div className="mt-1 text-[10px] text-violet-300" dir="ltr">
+                                      ↩️ Reply to @{p.replyTo}
+                                    </div>
+                                  )}
+                                  {p.whyReason && <div className="mt-0.5 text-[10px] text-amber-200/90">🎯 {p.whyReason}</div>}
+                                  <div className="mt-1 whitespace-pre-wrap break-words leading-relaxed text-slate-200" dir="auto">
                                     {p.text}
                                   </div>
                                   {(p.likes != null || p.replies != null || p.views != null) && (

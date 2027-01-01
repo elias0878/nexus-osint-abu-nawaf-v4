@@ -194,6 +194,109 @@ export interface ExtractedPostSample {
   likes?: number | null;
   replies?: number | null;
   views?: number | null;
+  replyTo?: string | null;
+  parentText?: string | null;
+  whyReason?: string | null;
+}
+
+export interface DiscourseUtteranceDTO {
+  id: string;
+  platform: string;
+  handle: string;
+  authorName?: string | null;
+  url?: string | null;
+  fullText: string;
+  when: {
+    iso: string | null;
+    dayOfWeekAr: string | null;
+    timeBucketAr: string | null;
+    mentionedDates: string[];
+  };
+  interaction: {
+    kind: string;
+    kindAr: string;
+    targetHandle?: string | null;
+    targetName?: string | null;
+    parentUrl?: string | null;
+    parentText?: string | null;
+    mentionedHandles: string[];
+  };
+  why: {
+    intent: string;
+    intentAr: string;
+    reasonAr: string;
+    sentimentAr: string;
+  };
+  clues: {
+    addresses: { value: string; kind: string; kindAr: string; quote: string }[];
+    numbers: { value: string; kind: string; label: string; quote: string }[];
+    contacts: { value: string; kind: string; label?: string; quote: string }[];
+    disclosures: { label: string; value: string; quote: string }[];
+    totalCount: number;
+  };
+  deviceClient?: string | null;
+  media: string[];
+  altTexts: string[];
+  metrics?: {
+    likes?: number | null;
+    replies?: number | null;
+    reposts?: number | null;
+    views?: number | null;
+  };
+}
+
+export interface DiscourseIntelSummary {
+  utterances: DiscourseUtteranceDTO[];
+  stats: {
+    totalTexts: number;
+    fullChars: number;
+    repliesCount: number;
+    quotesCount: number;
+    withAddressesCount: number;
+    withNumbersCount: number;
+    topRepliedHandles: { handle: string; platform: string; count: number }[];
+    topIntents: { intentAr: string; count: number }[];
+    deviceClients: { client: string; count: number }[];
+    allExtractedAddresses: string[];
+    allExtractedNumbers: string[];
+  };
+}
+
+export interface ChronoEventDTO {
+  id: string;
+  iso: string;
+  ts: number;
+  year: string;
+  yearMonth: string;
+  day: string;
+  timeUtc: string;
+  category: "account_created" | "breach" | "archive" | "post" | "reply" | "git_commit" | "media_exif" | "domain_infra";
+  badgeAr: string;
+  platform: string;
+  actor: string;
+  title: string;
+  fullText: string;
+  targetHandle?: string | null;
+  parentText?: string | null;
+  whyAr?: string | null;
+  cluesSummary: string[];
+  url?: string | null;
+  corroborated: boolean;
+}
+
+export interface BiographicalChapterDTO {
+  id: string;
+  title: string;
+  summaryAr: string;
+  bullets: string[];
+}
+
+export interface BiographicalDossierDTO {
+  headlineAr: string;
+  earliestSeenIso: string | null;
+  latestSeenIso: string | null;
+  activeSpanYears: number | null;
+  chapters: BiographicalChapterDTO[];
 }
 
 export interface ExtractedIntelSummary {
@@ -222,6 +325,9 @@ export interface SummaryDTO {
   emailIntel?: EmailIntelItem[];
   breachIntel?: BreachIntelItem[];
   extractedIntel?: ExtractedIntelSummary;
+  discourseIntel?: DiscourseIntelSummary;
+  masterChronology?: ChronoEventDTO[];
+  biographicalDossier?: BiographicalDossierDTO;
   /** حد الإثبات المطبّق (قابل للتخصيص) */
   verifiedThreshold: number;
   /** بيانات دون حد الإثبات — تُعرض في قسم «غير مثبت» منفصل */

@@ -49,7 +49,14 @@ export async function GET(req: Request, { params }: Ctx) {
     return new NextResponse(toGraphML(ents.filter((e) => !e.ignored), eds), { headers: { "content-type": "application/xml; charset=utf-8", "content-disposition": `attachment; filename="nexus-${id}.graphml"` } });
   }
   if (format === "md") {
-    return new NextResponse(watermarkBanner(watermark) + (summary ? summaryToMarkdown(summary) : ""), { headers: { "content-type": "text/markdown; charset=utf-8", "content-disposition": `attachment; filename="nexus-${id}-${watermark.status}.md"` } });
+    const mdModeRaw = new URL(req.url).searchParams.get("mode");
+    const mdMode = mdModeRaw === "chronological" || mdModeRaw === "biographical" || mdModeRaw === "discourse" ? mdModeRaw : "standard";
+    return new NextResponse(watermarkBanner(watermark) + (summary ? summaryToMarkdown(summary, mdMode) : ""), {
+      headers: {
+        "content-type": "text/markdown; charset=utf-8",
+        "content-disposition": `attachment; filename="nexus-${id}-${mdMode}-${watermark.status}.md"`,
+      },
+    });
   }
   if (format === "json") {
     return new NextResponse(JSON.stringify(payload, null, 2), { headers: { "content-type": "application/json; charset=utf-8", "content-disposition": `attachment; filename="nexus-${id}.json"` } });
@@ -71,7 +78,10 @@ export async function GET(req: Request, { params }: Ctx) {
     "EXPORT_STATUS.json": strToU8(JSON.stringify(watermark, null, 2)),
     "README_STATUS.txt": strToU8(`${watermark.status === "final" ? "FINAL" : "PARTIAL / غير مكتمل"} — ${watermark.completion_pct}%\nexported: ${watermark.exported_at_utc}\nconfig fingerprint: ${watermark.config_fingerprint}\n${watermark.auto_delete_notice}\n`),
     "config_snapshot.json": strToU8(JSON.stringify(inv[0].configSnapshot ?? {}, null, 2)),
-    "report.md": strToU8(watermarkBanner(watermark) + (summary ? summaryToMarkdown(summary) : "")),
+    "report.md": strToU8(watermarkBanner(watermark) + (summary ? summaryToMarkdown(summary, "standard") : "")),
+    "report-chronological.md": strToU8(watermarkBanner(watermark) + (summary ? summaryToMarkdown(summary, "chronological") : "")),
+    "report-biographical.md": strToU8(watermarkBanner(watermark) + (summary ? summaryToMarkdown(summary, "biographical") : "")),
+    "report-discourse.md": strToU8(watermarkBanner(watermark) + (summary ? summaryToMarkdown(summary, "discourse") : "")),
     "pir.md": strToU8(pirToMarkdown(pir)),
     "timeline.json": strToU8(JSON.stringify(inv[0].timeline ?? [], null, 2)),
     "graph.graphml": strToU8(toGraphML(ents.filter((e) => !e.ignored), eds)),

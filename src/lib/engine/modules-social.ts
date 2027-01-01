@@ -36,6 +36,7 @@ import {
 } from "./util";
 import { multiSearch, xRealtimeSearch } from "./search-engines";
 import { mineText } from "./text-miner";
+import { analyzeUtterance, decodeSnowflakeIso } from "./discourse-intel";
 
 /* ----------------------------- بوابة حماية الهوية من تشابه المعرّفات ----------------------------- */
 
@@ -459,17 +460,33 @@ interface SynTweet {
   id_str: string;
   full_text?: string;
   text?: string;
+  note_tweet?: { note_tweet_results?: { result?: { text?: string } } };
   created_at: string;
   favorite_count?: number;
   reply_count?: number;
   retweet_count?: number;
   quote_count?: number;
   lang?: string;
+  source?: string;
   permalink?: string;
   in_reply_to_screen_name?: string | null;
+  in_reply_to_status_id_str?: string | null;
+  quoted_status?: {
+    id_str?: string;
+    full_text?: string;
+    text?: string;
+    created_at?: string;
+    user?: { screen_name?: string; name?: string };
+  };
   user: { screen_name: string; name?: string; description?: string; location?: string; followers_count?: number; friends_count?: number; favourites_count?: number; statuses_count?: number; media_count?: number; created_at?: string; profile_image_url_https?: string; profile_banner_url?: string; id_str?: string; protected?: boolean; verified?: boolean; is_blue_verified?: boolean; entities?: { url?: { urls?: { expanded_url?: string; display_url?: string }[] } } };
-  entities?: { media?: { media_url_https: string; type: string }[] };
-  extended_entities?: { media?: { media_url_https: string; type: string; video_info?: { variants?: { url: string; content_type?: string }[] } }[] };
+  entities?: { media?: { media_url_https: string; type: string; ext_alt_text?: string }[] };
+  extended_entities?: { media?: { media_url_https: string; type: string; ext_alt_text?: string; video_info?: { variants?: { url: string; content_type?: string }[] } }[] };
+}
+
+function cleanSourceClient(src?: string | null): string | null {
+  if (!src) return null;
+  const plain = src.replace(/<[^>]+>/g, "").trim();
+  return plain || null;
 }
 
 async function syndicationProfile(handle: string, signal?: AbortSignal): Promise<{ user: FxUser | null; statuses: FxStatus[]; reachable: boolean }> {
@@ -504,7 +521,7 @@ async function syndicationProfile(handle: string, signal?: AbortSignal): Promise
           likes: su.favourites_count,
           tweets: su.statuses_count,
           media_count: su.media_count,
-          joined: su.created_at,
+          joined: su.created_at || decodeSnowflakeIso(su.id_str) || undefined,
           avatar_url: su.profile_image_url_https?.replace("_normal", ""),
           banner_url: su.profile_banner_url,
           id: su.id_str,
@@ -515,10 +532,11 @@ async function syndicationProfile(handle: string, signal?: AbortSignal): Promise
       : null;
     const statuses: FxStatus[] = tweets.map((t) => {
       const media = t.extended_entities?.media ?? t.entities?.media ?? [];
+      const fullTxt = t.note_tweet?.note_tweet_results?.result?.text ?? t.full_text ?? t.text ?? "";
       return {
         id: t.id_str,
         url: `https://x.com/${t.user.screen_name}/status/${t.id_str}`,
-        text: t.full_text ?? t.text ?? "",
+        text: fullTxt,
         created_at: t.created_at,
         created_timestamp: Math.floor(new Date(t.created_at).getTime() / 1000),
         likes: t.favorite_count,
@@ -526,9 +544,18 @@ async function syndicationProfile(handle: string, signal?: AbortSignal): Promise
         reposts: t.retweet_count,
         quotes: t.quote_count,
         lang: t.lang ?? null,
+        source: cleanSourceClient(t.source),
         replying_to: t.in_reply_to_screen_name ? { screen_name: t.in_reply_to_screen_name } : null,
+        replying_to_status: t.in_reply_to_status_id_str ?? null,
+        quote: t.quoted_status
+          ? {
+              url: t.quoted_status.id_str && t.quoted_status.user?.screen_name ? `https://x.com/${t.quoted_status.user.screen_name}/status/${t.quoted_status.id_str}` : undefined,
+              author: { screen_name: t.quoted_status.user?.screen_name, name: t.quoted_status.user?.name },
+              text: t.quoted_status.full_text ?? t.quoted_status.text,
+            }
+          : undefined,
         author: { screen_name: t.user.screen_name, name: t.user.name },
-        media: { all: media.map((x) => ({ type: x.type === "photo" ? "photo" : "video", url: x.media_url_https, thumbnail_url: x.media_url_https })) },
+        media: { all: media.map((x) => ({ type: x.type === "photo" ? "photo" : "video", url: x.media_url_https, thumbnail_url: x.media_url_https, altText: x.ext_alt_text })) },
       };
     });
     return { user, statuses, reachable: true };
@@ -622,6 +649,7 @@ interface FxStatus {
   id: string;
   url: string;
   text: string;
+  raw_text?: { text?: string };
   created_at: string;
   created_timestamp?: number;
   likes?: number;
@@ -630,10 +658,20 @@ interface FxStatus {
   quotes?: number;
   views?: number | null;
   lang?: string | null;
-  replying_to?: { screen_name?: string } | string | null;
+  source?: string | null;
+  replying_to?: { screen_name?: string; post?: string } | string | null;
+  replying_to_status?: string | null;
+  parent_tweet?: {
+    id: string;
+    url: string;
+    author: string;
+    author_name?: string;
+    text: string;
+    created_at?: string;
+  } | null;
   author: { screen_name: string; name?: string };
-  media?: { all?: { type: string; url: string; thumbnail_url?: string }[]; photos?: { url: string }[] };
-  quote?: { url?: string; author?: { screen_name?: string }; text?: string };
+  media?: { all?: { type: string; url: string; thumbnail_url?: string; altText?: string }[]; photos?: { url: string; altText?: string }[] };
+  quote?: { url?: string; author?: { screen_name?: string; name?: string }; text?: string; created_at?: string };
   reposted_by?: unknown;
 }
 
@@ -642,7 +680,12 @@ export async function fxStatuses(handle: string, pages: number, signal?: AbortSi
   return cached(`fxs:${cleanH.toLowerCase()}:${pages}`, 300_000, async () => {
     const byId = new Map<string, FxStatus>();
     const addStatus = (s: FxStatus | null | undefined) => {
-      if (s?.id && !byId.has(s.id)) byId.set(s.id, s);
+      if (!s?.id) return;
+      const fullTxt = s.raw_text?.text && s.raw_text.text.length > (s.text?.length ?? 0) ? s.raw_text.text : s.text;
+      const prev = byId.get(s.id);
+      if (!prev || (fullTxt?.length ?? 0) > (prev.text?.length ?? 0)) {
+        byId.set(s.id, { ...prev, ...s, text: fullTxt ?? "" });
+      }
     };
 
     // 1) بالتوازي: syndication الرسمي (عبر بصمة TLS) + واجهة fxtwitter للخط الزمني
@@ -688,7 +731,7 @@ export async function fxStatuses(handle: string, pages: number, signal?: AbortSi
             id: tid,
             url: p.url || `https://x.com/${cleanH}/status/${tid}`,
             text: p.text ?? "",
-            created_at: p.at ?? "",
+            created_at: p.at ?? decodeSnowflakeIso(tid) ?? "",
             likes: p.likes,
             replies: p.replies,
             reposts: p.reposts,
@@ -702,13 +745,43 @@ export async function fxStatuses(handle: string, pages: number, signal?: AbortSi
         const m = h.url.match(/(?:x|twitter)\.com\/([^/?#]+)\/status\/(\d{10,22})/i);
         if (m && m[1].toLowerCase() === cleanH.toLowerCase() && !byId.has(m[2])) statusIds.add(m[2]);
       }
-      await pool([...statusIds].slice(0, 12), 4, async (tid) => {
+      await pool([...statusIds].slice(0, 14), 4, async (tid) => {
         const st = await getJson<{ tweet?: FxStatus }>(`https://api.fxtwitter.com/${encodeURIComponent(cleanH)}/status/${tid}`, {
           timeout: 9000,
           signal,
           trusted: true,
         }).catch(() => null);
         if (st?.data?.tweet) addStatus(st.data.tweet);
+      });
+    }
+
+    // 3) ترطيب سياق الردود (Parent Tweet Hydration): جلب المنشور الأصلي الذي ردّ عليه الهدف لمعرفة «على من رد ولماذا وماذا قال الطرف الآخر»
+    if (!signal?.aborted) {
+      const needParent = [...byId.values()]
+        .filter((s) => {
+          const pid = s.replying_to_status || (typeof s.replying_to === "object" ? s.replying_to?.post : undefined);
+          return Boolean(pid && !s.parent_tweet);
+        })
+        .slice(0, 10);
+      await pool(needParent, 4, async (s) => {
+        const pid = s.replying_to_status || (typeof s.replying_to === "object" ? s.replying_to?.post : undefined);
+        if (!pid) return;
+        const pRes = await getJson<{ tweet?: FxStatus }>(`https://api.fxtwitter.com/i/status/${encodeURIComponent(pid)}`, {
+          timeout: 7500,
+          signal,
+          trusted: true,
+        }).catch(() => null);
+        const pt = pRes?.data?.tweet;
+        if (pt?.id) {
+          s.parent_tweet = {
+            id: pt.id,
+            url: pt.url || `https://x.com/${pt.author?.screen_name ?? "i"}/status/${pt.id}`,
+            author: pt.author?.screen_name ?? (typeof s.replying_to === "string" ? s.replying_to : s.replying_to?.screen_name ?? ""),
+            author_name: pt.author?.name,
+            text: (pt.raw_text?.text ?? pt.text ?? "").slice(0, 4000),
+            created_at: pt.created_at,
+          };
+        }
       });
     }
 
@@ -787,7 +860,7 @@ const xProfile: ModuleDef = {
 
     const allKunyas = [...new Set([...parsedDisplay.kunyas, ...parsedBioNames.kunyas, ...bioMined.facts.filter((f) => f.kind === "kunya").map((f) => f.value)])];
     const allRoles = [...new Set([...parsedDisplay.roles, ...bioMined.facts.filter((f) => f.kind === "job").map((f) => f.value)])];
-    const joined = isoDate(u.joined);
+    const joined = isoDate(u.joined) || decodeSnowflakeIso(u.id);
     return ok(
       {
         exists: true,
@@ -888,7 +961,12 @@ const xOsint: ModuleDef = {
     const hashtags: Record<string, number> = {};
     for (const m of text.matchAll(/#([\p{L}\p{N}_]{2,40})/gu)) hashtags[m[1].toLowerCase()] = (hashtags[m[1].toLowerCase()] ?? 0) + 1;
     const langs: Record<string, number> = {};
-    for (const s of own) if (s.lang) langs[s.lang] = (langs[s.lang] ?? 0) + 1;
+    const devices: Record<string, number> = {};
+    for (const s of own) {
+      if (s.lang) langs[s.lang] = (langs[s.lang] ?? 0) + 1;
+      const cl = cleanSourceClient(s.source);
+      if (cl) devices[cl] = (devices[cl] ?? 0) + 1;
+    }
     const urls = [...new Set((text.match(/https?:\/\/[^\s]+/g) ?? []).filter((x) => !/t\.co\/|x\.com\/|twitter\.com\//.test(x)))];
     const ageDays = u?.joined ? Math.max(1, Math.round((Date.now() - Date.parse(u.joined)) / 86400000)) : null;
     const tweetsPerDay = u?.tweets && ageDays ? +(u.tweets / ageDays).toFixed(2) : null;
@@ -905,9 +983,9 @@ const xOsint: ModuleDef = {
         if (c && c.type !== "domain") cands.push(c);
         else if (c) cands.push({ ...c, origin: "search", confidence: 44 });
       }
-      // ترقية 2026-12-21: تعدين نص التغريدات كلها (بريد/هاتف/حسابات مذكورة) —
-      // كانت الروابط فقط تُستخرج والتغريدات تُخزَّن دون أن يُتفرّع منها
-      cands.push(...mineTextCandidates(text, 56, "engage", "نص تغريدات الحساب", { platformType: "x_account", maxHandles: 10, skipUrls: true }));
+      // ترقية v5.0: تعدين النص الكامل للتغريدات والنصوص المقتبسة ونصوص الصور البديلة (altText)
+      const altJoined = own.flatMap((s) => (s.media?.all ?? []).map((m) => m.altText).filter(Boolean)).join("\n");
+      cands.push(...mineTextCandidates(`${text}\n${altJoined}`, 56, "engage", "نص تغريدات الحساب", { platformType: "x_account", maxHandles: 12, skipUrls: true }));
     }
     return ok(
       {
@@ -922,9 +1000,30 @@ const xOsint: ModuleDef = {
         estimated_utc_offset: own.length >= 12 ? `UTC${estOffset >= 0 ? "+" : ""}${estOffset} (تقديري من نافذة الخمول)` : null,
         top_hashtags: Object.entries(hashtags).sort((a, b) => b[1] - a[1]).slice(0, 12),
         languages: langs,
+        device_clients: devices,
         links_posted: urls.slice(0, 30),
         flags,
-        latest: own.slice(0, 12).map((s) => ({ url: s.url, text: s.text.slice(0, 280), at: s.created_at, likes: s.likes, reposts: s.reposts, replies: s.replies, views: s.views })),
+        latest: own.slice(0, 20).map((s) => {
+          const rt = typeof s.replying_to === "string" ? s.replying_to : s.replying_to?.screen_name;
+          return {
+            id: s.id,
+            url: s.url,
+            text: s.text.slice(0, 8000),
+            at: s.created_at || decodeSnowflakeIso(s.id),
+            reply_to: rt ?? null,
+            parent_url: s.parent_tweet?.url ?? null,
+            parent_text: s.parent_tweet?.text ?? null,
+            quoted_author: s.quote?.author?.screen_name ?? null,
+            quoted_text: s.quote?.text ?? null,
+            device_source: cleanSourceClient(s.source),
+            media: (s.media?.all ?? []).map((m) => m.url),
+            alt_texts: (s.media?.all ?? []).map((m) => m.altText).filter(Boolean),
+            likes: s.likes,
+            reposts: s.reposts,
+            replies: s.replies,
+            views: s.views,
+          };
+        }),
       },
       dedupeCandidates(cands),
       { engine: "fxtwitter", entityPatch: { lastActive: own[0]?.created_at ? isoDate(own[0].created_at) : undefined } },
@@ -1031,6 +1130,57 @@ const xEngagement: ModuleDef = {
       }));
     // ترقية 2026-12-21: تعدين نص التغريدات (بريد/هاتف/محافظ/روابط) — التفاعلات مغطاة أعلاه
     cands.push(...mineTextCandidates(own.map((s) => s.text).join("\n"), 52, "engage", "نص تغريدات الحساب", { skipUrls: true }));
+    const analyzedTweets = own.slice(0, 40).map((s) => {
+      const rt = typeof s.replying_to === "string" ? s.replying_to : s.replying_to?.screen_name;
+      const ut = analyzeUtterance({
+        id: s.id,
+        platform: "X",
+        handle: h,
+        authorName: s.author?.name,
+        url: s.url,
+        text: s.text,
+        at: s.created_at || decodeSnowflakeIso(s.id),
+        replyToHandle: rt ?? s.parent_tweet?.author ?? null,
+        replyToName: s.parent_tweet?.author_name ?? null,
+        parentUrl: s.parent_tweet?.url ?? null,
+        parentText: s.parent_tweet?.text ?? null,
+        quotedHandle: s.quote?.author?.screen_name ?? null,
+        quotedName: s.quote?.author?.name ?? null,
+        quotedText: s.quote?.text ?? null,
+        deviceClient: cleanSourceClient(s.source),
+        media: (s.media?.all ?? []).map((m) => m.url),
+        altTexts: (s.media?.all ?? []).map((m) => m.altText ?? "").filter(Boolean),
+        likes: s.likes,
+        replies: s.replies,
+        reposts: s.reposts,
+        views: s.views,
+      });
+      return {
+        id: s.id,
+        url: s.url,
+        text: ut.fullText,
+        at: ut.when.iso ?? s.created_at,
+        interaction_kind: ut.interaction.kindAr,
+        reply_to: ut.interaction.targetHandle,
+        parent_url: ut.interaction.parentUrl,
+        parent_text: ut.interaction.parentText,
+        quoted_author: s.quote?.author?.screen_name ?? null,
+        quoted_text: s.quote?.text ?? null,
+        why_reason: ut.why.reasonAr,
+        intent: ut.why.intentAr,
+        addresses_mentioned: ut.clues.addresses.map((a) => `${a.kindAr}: ${a.value}`),
+        numbers_mentioned: ut.clues.numbers.map((n) => `${n.label}: ${n.value}`),
+        contacts_mentioned: ut.clues.contacts.map((c) => `${c.label ?? c.kind}: ${c.value}`),
+        disclosures: ut.clues.disclosures.map((d) => `${d.label}: ${d.value}`),
+        device_source: ut.deviceClient,
+        likes: s.likes,
+        reposts: s.reposts,
+        replies: s.replies,
+        quotes: s.quotes,
+        views: s.views,
+        analysis: ut,
+      };
+    });
     return ok(
       {
         handle: h,
@@ -1039,16 +1189,7 @@ const xEngagement: ModuleDef = {
         totals,
         avg_likes: own.length ? Math.round(totals.likes / own.length) : 0,
         top_interactions: top.slice(0, 25).map(([hd, v]) => ({ handle: hd, count: v.n, kinds: [...v.kinds] })),
-        tweets: own.slice(0, 30).map((s) => ({
-          url: s.url,
-          text: s.text.slice(0, 300),
-          at: s.created_at,
-          likes: s.likes,
-          reposts: s.reposts,
-          replies: s.replies,
-          quotes: s.quotes,
-          views: s.views,
-        })),
+        tweets: analyzedTweets,
       },
       cands,
       { engine: "fxtwitter" },
@@ -1515,15 +1656,19 @@ const github: ModuleDef = {
     const u = prof.data;
     if (!u) return fail(`استجابة غير صالحة (HTTP ${prof.status})`);
 
-    const [repos, events, orgs, socialAccs, keysInfo] = await Promise.all([
+    const [repos, events, orgs, socialAccs, keysInfo, issuesRes] = await Promise.all([
       getJson<Record<string, unknown>[]>(`https://api.github.com/users/${encodeURIComponent(h)}/repos?per_page=30&sort=pushed`, { headers: hd, signal: ctx.signal, trusted: true }),
-      getJson<{ type: string; created_at: string; repo?: { name: string }; payload?: { commits?: { author?: { name?: string; email?: string } }[] } }[]>(
+      getJson<{ type: string; created_at: string; repo?: { name: string }; payload?: { action?: string; issue?: { title?: string; body?: string; html_url?: string }; comment?: { body?: string; html_url?: string }; commits?: { sha?: string; message?: string; author?: { name?: string; email?: string } }[] } }[]>(
         `https://api.github.com/users/${encodeURIComponent(h)}/events/public?per_page=100`,
         { headers: hd, signal: ctx.signal, trusted: true },
       ),
       getJson<{ login: string; description?: string }[]>(`https://api.github.com/users/${encodeURIComponent(h)}/orgs`, { headers: hd, signal: ctx.signal, trusted: true }),
       getJson<{ provider: string; url: string }[]>(`https://api.github.com/users/${encodeURIComponent(h)}/social_accounts`, { headers: hd, signal: ctx.signal, trusted: true }),
       fetchGithubKeys(h, ctx.signal),
+      getJson<{ items?: { html_url?: string; title?: string; body?: string; created_at?: string; state?: string; repository_url?: string }[] }>(
+        `https://api.github.com/search/issues?q=${encodeURIComponent(`author:${h}`)}&sort=updated&per_page=10`,
+        { headers: hd, signal: ctx.signal, trusted: true, timeout: 9000 },
+      ).catch(() => null),
     ]);
 
     const name = safeStr(u.name);
@@ -1640,7 +1785,34 @@ const github: ModuleDef = {
         updated_at: u.updated_at,
         repos: repoList,
         commit_emails: [...emails.entries()].map(([e, v]) => ({ email: e, ...v })),
-        recent_events: (Array.isArray(events.data) ? events.data : []).slice(0, 15).map((e) => ({ type: e.type, repo: e.repo?.name, at: e.created_at })),
+        commit_messages: (Array.isArray(events.data) ? events.data : [])
+          .flatMap((ev) =>
+            (ev.payload?.commits ?? [])
+              .filter((c) => c.message)
+              .map((c) => ({
+                repo: ev.repo?.name,
+                at: ev.created_at,
+                text: String(c.message ?? "").slice(0, 2000),
+                author_email: c.author?.email,
+                url: ev.repo?.name && c.sha ? `https://github.com/${ev.repo.name}/commit/${c.sha}` : undefined,
+              })),
+          )
+          .slice(0, 25),
+        issues_and_discussions: (issuesRes?.data?.items ?? []).slice(0, 12).map((it) => ({
+          url: it.html_url,
+          title: it.title,
+          text: `${it.title ?? ""}\n${(it.body ?? "").slice(0, 4000)}`.trim(),
+          at: it.created_at,
+          repo: it.repository_url?.replace("https://api.github.com/repos/", ""),
+          state: it.state,
+        })),
+        recent_events: (Array.isArray(events.data) ? events.data : []).slice(0, 20).map((e) => ({
+          type: e.type,
+          repo: e.repo?.name,
+          at: e.created_at,
+          comment_text: e.payload?.comment?.body?.slice(0, 3000),
+          comment_url: e.payload?.comment?.html_url,
+        })),
         corroborated: gate.corroborated,
       },
       dedupeCandidates(cands),
