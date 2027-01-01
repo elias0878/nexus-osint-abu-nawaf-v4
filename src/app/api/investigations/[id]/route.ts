@@ -30,18 +30,20 @@ export async function GET(req: Request, { params }: Ctx) {
   if (!inv.length) return NextResponse.json({ error: "غير موجود" }, { status: 404 });
 
   const live = isLive(id);
-  // فحص ETag سريع لتقليل استهلاك قاعدة البيانات والشبكة عند الاستطلاع المتكرر (HTTP 304)
+  // فحص ETag سريع يعمل حتى أثناء التشغيل الحيّ (HTTP 304 بـ 0 بايت عند ثبات الحالة)
   const stampRows = await db.execute(sql`
     SELECT
       (SELECT COALESCE(max(id), 0)::int FROM results WHERE investigation_id = ${id}) AS max_res,
       (SELECT count(*)::int FROM results WHERE investigation_id = ${id}) AS res_total,
       (SELECT count(*)::int FROM entities WHERE investigation_id = ${id}) AS ent_total,
+      (SELECT count(*)::int FROM entities WHERE investigation_id = ${id} AND status IN ('pending', 'running')) AS ent_active,
       (SELECT COALESCE(max(id), 0)::int FROM logs WHERE investigation_id = ${id}) AS max_log,
-      (SELECT count(*)::int FROM approvals WHERE investigation_id = ${id} AND status = 'pending') AS app_pending
+      (SELECT count(*)::int FROM approvals WHERE investigation_id = ${id} AND status = 'pending') AS app_pending,
+      jsonb_array_length(COALESCE((SELECT timeline FROM investigations WHERE id = ${id}), '[]'::jsonb))::int AS tl_len
   `);
-  const st = (stampRows.rows[0] ?? {}) as { max_res?: number; res_total?: number; ent_total?: number; max_log?: number; app_pending?: number };
-  const etag = `W/"inv-${id}-${inv[0].status}-${inv[0].updatedAt?.getTime?.() ?? 0}-${st.ent_total ?? 0}-${st.max_res ?? 0}-${st.res_total ?? 0}-${st.max_log ?? 0}-${st.app_pending ?? 0}-${live ? 1 : 0}"`;
-  if (!kicked && inv[0].status !== "running" && req.headers.get("if-none-match") === etag) {
+  const st = (stampRows.rows[0] ?? {}) as { max_res?: number; res_total?: number; ent_total?: number; ent_active?: number; max_log?: number; app_pending?: number; tl_len?: number };
+  const etag = `W/"inv-${id}-${inv[0].status}-${inv[0].updatedAt?.getTime?.() ?? 0}-${st.ent_total ?? 0}-${st.ent_active ?? 0}-${st.max_res ?? 0}-${st.res_total ?? 0}-${st.max_log ?? 0}-${st.app_pending ?? 0}-${st.tl_len ?? 0}-${live ? 1 : 0}"`;
+  if (!kicked && req.headers.get("if-none-match") === etag) {
     return new NextResponse(null, { status: 304, headers: { ETag: etag, "Cache-Control": "no-cache" } });
   }
 

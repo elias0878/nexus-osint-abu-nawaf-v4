@@ -298,14 +298,14 @@ export default function HomePage() {
           {/* eslint-disable-next-line @next/next/no-img-element */}
           <img src="/brand/nexus-logo.svg" alt="NEXUS OSINT" className="h-11 w-11 rounded-xl border border-cyan-500/30 bg-slate-950/70 p-1 shadow-lg shadow-cyan-950/50" />
           <div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <h1 className="text-2xl font-black tracking-tight">
-                <span className="bg-gradient-to-l from-cyan-300 via-sky-300 to-violet-400 bg-clip-text text-transparent">NEXUS</span>{" "}
-                <span className="text-slate-200">OSINT</span>
+                <span className="bg-gradient-to-l from-emerald-300 via-cyan-300 to-sky-400 bg-clip-text text-transparent">NEXUS</span>{" "}
+                <span className="text-slate-100">OSINT</span>
               </h1>
-              <span className="mono rounded-full border border-cyan-500/40 bg-cyan-500/10 px-2 py-0.5 text-[10px] font-bold text-cyan-300">v3.0</span>
+              <span className="tactical-badge mono rounded-full px-2.5 py-0.5 text-[10px] font-bold">v4.0 · TACTICAL</span>
             </div>
-            <p className="text-[11px] text-slate-400">منصّة الاستخبارات مفتوحة المصدر · تقييم Admiralty A–F / 1–6 · ربط المتتبّعات</p>
+            <p className="text-[11px] text-slate-400">منصّة الاستخبارات السيبرانية التكتيكية · بصمة الوجه العصبية 128D · Admiralty A–F · حزم استخبارات خفيفة</p>
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -359,7 +359,7 @@ export default function HomePage() {
                 <option key={t} value={t}>{TYPE_ICONS[t]} {TYPE_LABELS[t]}</option>
               ))}
             </select>
-            <button onClick={start} disabled={!seeds.length || busy} className="flex-1 rounded-xl bg-gradient-to-l from-cyan-400 to-violet-500 px-4 py-2 font-black text-slate-950 transition hover:brightness-110 disabled:opacity-40">
+            <button onClick={start} disabled={!seeds.length || busy} className="flex-1 rounded-xl bg-gradient-to-l from-emerald-400 to-cyan-400 px-4 py-2 font-black text-slate-950 transition hover:brightness-110 disabled:opacity-40">
               {busy ? "جارٍ البدء…" : "🚀 ابدأ التحقيق"}
             </button>
           </div>
@@ -584,13 +584,24 @@ export default function HomePage() {
                 <input dir="ltr" value={opts.scope.allowTypes.join(", ")} onChange={(e) => updScope({ allowTypes: csv(e.target.value) })} className="mono mt-1 w-full rounded border border-slate-700 bg-slate-950 px-2 py-1" />
               </label>
             </Card>
-            <Card title={<>🧩 الوحدات <Help text={HELP.modules} /></>} hint="أوقف ما لا تريد تشغيله" className="md:col-span-2">
+            <Card title={<>🧩 الوحدات والحزم القابلة للتنزيل <Help text={HELP.modules} /></>} hint="أوقف ما لا تريد تشغيله" className="md:col-span-2">
               <div className="flex flex-wrap gap-1.5">
                 {modules.map((m) => {
                   const off = opts.excludedModules.includes(m.id);
                   return (
-                    <button key={m.id} title={m.description} onClick={() => toggleModule(m.id)} className={`rounded-lg border px-2 py-1 text-[11px] ${off ? "border-slate-700 text-slate-600 line-through" : "border-cyan-700/50 bg-cyan-500/10 text-cyan-300"}`}>
-                      {m.id}
+                    <button
+                      key={m.id}
+                      title={`${m.name} — ${m.description}`}
+                      onClick={() => toggleModule(m.id)}
+                      className={`rounded-lg border px-2 py-1 text-[11px] ${
+                        off
+                          ? "border-slate-700 text-slate-600 line-through"
+                          : m.downloadable
+                            ? "border-emerald-500/50 bg-emerald-500/10 text-emerald-300"
+                            : "border-cyan-700/50 bg-cyan-500/10 text-cyan-300"
+                      }`}
+                    >
+                      {m.downloadable ? `⬇ ${m.id}` : m.id}
                     </button>
                   );
                 })}

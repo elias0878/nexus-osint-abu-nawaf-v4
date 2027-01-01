@@ -32,7 +32,7 @@ export async function POST(req: Request) {
     .returning();
   await audit(req, { userId: u.id, email: u.email, event: "password_changed", actor: u.email, detail: "تغيير ذاتي — أُنهيت الجلسات الأخرى" });
   const s = newSession(fresh.id, fresh.sessionVersion, false);
-  const res = NextResponse.json({ ok: true });
-  res.cookies.set(SESSION_COOKIE, s.token, cookieOptions(s.maxAge));
+  const res = NextResponse.json({ ok: true, sessionToken: s.token });
+  res.cookies.set(SESSION_COOKIE, s.token, cookieOptions(s.maxAge, req));
   return res;
 }

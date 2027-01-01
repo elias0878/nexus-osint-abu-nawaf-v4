@@ -57,6 +57,21 @@ export function newSession(uid: number, sv: number, remember: boolean): { token:
   return { token: signSession({ u: uid, v: sv, i: now, e: now + ttl, ...(remember ? { r: 1 as const } : {}) }), maxAge: ttl };
 }
 
-export function cookieOptions(maxAge: number) {
-  return { httpOnly: true, secure: process.env.NODE_ENV === "production", sameSite: "lax" as const, path: "/", maxAge };
+export function cookieOptions(maxAge: number, req?: Request) {
+  const host = (req?.headers.get("x-forwarded-host") || req?.headers.get("host") || "").toLowerCase();
+  const proto = (req?.headers.get("x-forwarded-proto") || "").toLowerCase();
+  const origin = (req?.headers.get("origin") || req?.headers.get("referer") || "").toLowerCase();
+  const fetchSite = (req?.headers.get("sec-fetch-site") || "").toLowerCase();
+  const fetchDest = (req?.headers.get("sec-fetch-dest") || "").toLowerCase();
+  const isPlainLocal = /^(localhost|127\.0\.0\.1)(:\d+)?$/.test(host) && proto !== "https" && !origin.startsWith("https://");
+  const isIframeOrCrossSite =
+    fetchSite === "cross-site" ||
+    fetchDest === "iframe" ||
+    /\.e2b\.(?:app|dev)|\.arena\.|arenapreview/i.test(host) ||
+    process.env.NEXUS_IFRAME_PREVIEW === "1";
+
+  if (!isPlainLocal && isIframeOrCrossSite) {
+    return { httpOnly: true, secure: true, sameSite: "none" as const, partitioned: true, path: "/", maxAge };
+  }
+  return { httpOnly: true, secure: !isPlainLocal && process.env.NODE_ENV === "production", sameSite: "lax" as const, path: "/", maxAge };
 }

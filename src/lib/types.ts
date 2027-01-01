@@ -224,6 +224,11 @@ export interface ModuleInfo {
   description: string;
   post?: boolean;
   collect?: string | null;
+  downloadable?: boolean;
+  installed?: boolean;
+  enabled?: boolean;
+  sizeEstimate?: string;
+  badge?: string;
 }
 
 export interface EntityDTO {

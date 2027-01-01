@@ -19,12 +19,16 @@ import {
   type DocMeta,
   type PlatformProfile,
 } from "./extract";
+import { decodeEntities } from "@/lib/format";
 import {
   profileUrlFor,
   textCandidates,
   mineTextCandidates,
   dedupeCandidates,
   activityProfile,
+  isDirectlyLinked,
+  isSiteBrand,
+  urlToCandidate,
 } from "./helpers";
 import { archiveHttp } from "./modules-web";
 import {
@@ -44,6 +48,8 @@ import {
   UA,
   sleep,
   waybackSnapshot,
+  extractEmails,
+  extractPhones,
 } from "./util";
 import { mineTextEntities } from "@/lib/detect";
 
@@ -152,6 +158,7 @@ function contentFromReader(
   url: string,
   j: NonNullable<Awaited<ReturnType<typeof jinaJson>>>,
 ): ContentInfo {
+  const mdLinks = [...new Set([...j.content.matchAll(/\[[^\]]*\]\((https?:\/\/[^)\s]+)\)/g)].map((m) => m[1]))].slice(0, 60);
   const text = j.content
     .replace(/!\[[^\]]*\]\([^)]*\)/g, " ")
     .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
@@ -192,7 +199,7 @@ function contentFromReader(
       })),
     feeds: [],
     trackers: [],
-    verifications: [],
+    verifications: mdLinks.map((u) => ({ kind: "markdown_link", id: u })),
     generator: "",
     geo: [],
     hashtags: [...new Set(text.match(/#[\p{L}\p{N}_]{2,40}/gu) ?? [])].slice(
@@ -205,6 +212,74 @@ function contentFromReader(
     state_sources: ["reader:r.jina.ai"],
     thin: text.length < 200,
   };
+}
+
+/** استخراج الروابط الاجتماعية ووسائل التواصل (<a href>، wa.me، mailto، tel، JSON-LD sameAs) من HTML الموقع الخاص بالهدف */
+function extractHtmlOutlinks(html: string, baseUrl: string, ownSite: boolean): { cands: Candidate[]; subpages: string[] } {
+  const cands: Candidate[] = [];
+  const subpages: string[] = [];
+  if (!html) return { cands, subpages };
+  const baseHost = hostOf(baseUrl);
+  const conf = ownSite ? 78 : 56;
+  const SHARE_INTENT_RE = /\/(?:sharer(?:\.php)?|intent\/(?:tweet|follow)|share(?:\?|$|\/)|pin\/create|submit\?url=)/i;
+
+  const pushHref = (rawHref: string, anchorText = "") => {
+    const href = decodeEntities(rawHref).trim();
+    if (!href || href.startsWith("#") || /^javascript:/i.test(href)) return;
+    if (/^mailto:/i.test(href)) {
+      const em = href.replace(/^mailto:/i, "").split("?")[0].trim().toLowerCase();
+      for (const valid of extractEmails(em)) {
+        cands.push({ type: "email", value: valid, relation: "بريد معلن في الموقع (mailto)", confidence: ownSite ? 84 : 62, origin: "link", corroborated: ownSite });
+      }
+      return;
+    }
+    if (/^tel:/i.test(href)) {
+      for (const ph of extractPhones(href.replace(/^tel:/i, ""))) {
+        cands.push({ type: "phone", value: ph, relation: "هاتف معلن في الموقع (tel)", confidence: ownSite ? 84 : 62, origin: "link", corroborated: ownSite });
+      }
+      return;
+    }
+    let abs = "";
+    try {
+      abs = new URL(href, baseUrl).toString();
+    } catch {
+      return;
+    }
+    if (!/^https?:\/\//i.test(abs) || SHARE_INTENT_RE.test(abs)) return;
+    // روابط واتساب wa.me / api.whatsapp.com/send?phone=
+    const waMatch = abs.match(/(?:wa\.me\/|whatsapp\.com\/send\/?\?(?:[^#]*&)?phone=)\+?(\d{8,15})/i);
+    if (waMatch) {
+      for (const ph of extractPhones(`+${waMatch[1]}`)) {
+        cands.push({ type: "phone", value: ph, label: "WhatsApp", relation: "رقم واتساب معلن في الموقع", confidence: ownSite ? 86 : 64, origin: "link", corroborated: ownSite, data: { whatsapp_url: abs } });
+      }
+      return;
+    }
+    const h = hostOf(abs);
+    if (h === baseHost) {
+      if (ownSite && /\/(contact|about|accounts|links|social|bio|connect|team|services|pages\/contact)/i.test(abs) && abs !== baseUrl && subpages.length < 3 && !subpages.includes(abs)) {
+        subpages.push(abs);
+      }
+      return;
+    }
+    const cand = urlToCandidate(abs, conf, "link", anchorText ? `رابط معلن في الموقع (${anchorText.slice(0, 32)})` : "رابط معلن في الموقع");
+    if (cand) {
+      cands.push({
+        ...cand,
+        corroborated: ownSite && cand.type !== "domain" && cand.type !== "url" ? true : cand.corroborated,
+      });
+    }
+  };
+
+  for (const m of html.matchAll(/<a\b[^>]*?\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))[^>]*>([\s\S]{0,240}?)<\/a>/gi)) {
+    const rawHref = m[1] ?? m[2] ?? m[3] ?? "";
+    const txt = (m[4] ?? "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+    pushHref(rawHref, txt);
+  }
+  // JSON-LD sameAs
+  for (const m of html.matchAll(/"sameAs"\s*:\s*(\[[\s\S]{0,2000}?\]|"https?:\/\/[^"]+")/gi)) {
+    for (const u of m[1].matchAll(/https?:\/\/[^"'\s,\]]+/gi)) pushHref(u[0], "sameAs");
+  }
+  return { cands, subpages };
 }
 
 /** مرشحات منجم الكيانات العالمي (2026-12-21) — تعدين أي نص (صفحة/مستند) إلى كيانات مصنّفة */
@@ -392,6 +467,7 @@ const webContent: ModuleDef = {
 
     // 2) جلب حيّ بمتصفح مُحاكى
     let c: ContentInfo | null = null;
+    let rawHtml = "";
     let engine = "http";
     const live = await http(url, {
       timeout: 16000,
@@ -400,6 +476,7 @@ const webContent: ModuleDef = {
       headers: BROWSER_HEADERS,
     }).catch((e: Error) => e);
     if (!(live instanceof Error) && live.ok && !isWall(live.url, live.text)) {
+      rawHtml = live.text;
       c = extractContent(live.text, live.url);
       tried.live = `HTTP ${live.status}`;
     } else {
@@ -439,6 +516,7 @@ const webContent: ModuleDef = {
     if (!c || (c.thin && !c.posts.length && !c.profile)) {
       const wb = await waybackSnapshot(url, ctx.signal);
       if (wb) {
+        if (!rawHtml) rawHtml = wb;
         const wc = extractContent(wb, `https://web.archive.org/web/2/${url}`);
         if (!c || wc.word_count > c.word_count) {
           c = c
@@ -509,6 +587,33 @@ const webContent: ModuleDef = {
       70,
       "قارئ المحتوى",
     );
+    // استخراج روابط الحسابات والهواتف والبريد من وسوم <a href> للموقع الرسمي للهدف + صفحات التواصل الفرعية
+    const ownSite = isDirectlyLinked(ctx.entity);
+    if (rawHtml) {
+      const outlinks = extractHtmlOutlinks(rawHtml, live instanceof Error ? url : live.url || url, ownSite);
+      for (const oc of outlinks.cands) {
+        if (!ownSite && isSiteBrand(url, String(oc.value))) continue;
+        cands.push(oc);
+      }
+      if (ownSite && outlinks.subpages.length) {
+        await pool(outlinks.subpages.slice(0, 2), 2, async (sp) => {
+          const sr = await http(sp, { timeout: 9000, signal: ctx.signal, maxBytes: 800_000, headers: BROWSER_HEADERS }).catch(() => null);
+          if (!sr?.ok || !sr.text) return;
+          const subOut = extractHtmlOutlinks(sr.text, sr.url || sp, true);
+          cands.push(...subOut.cands);
+          cands.push(...textCandidates(sr.text.replace(/<script[\s\S]*?<\/script>|<style[\s\S]*?<\/style>|<[^>]+>/gi, " "), 74, "link", `صفحة فرعية (${new URL(sp).pathname})`));
+        });
+      }
+    }
+    // روابط Markdown التي استخرجها القارئ البديل
+    for (const vObj of c.verifications ?? []) {
+      const vUrl = typeof vObj === "string" ? vObj : vObj.id;
+      if (!/^https?:\/\//i.test(vUrl)) continue;
+      const vc = urlToCandidate(vUrl, ownSite ? 74 : 52, "link", "رابط معلن في الصفحة");
+      if (vc && (ownSite || !isSiteBrand(url, String(vc.value)))) {
+        cands.push({ ...vc, corroborated: ownSite && vc.type !== "domain" && vc.type !== "url" ? true : vc.corroborated });
+      }
+    }
     // تعدين عميق لنص الصفحة (2026-12-21): IP/محافظ/معرّفات/هواتف إضافية يفوّتها التحليل البنيوي
     cands.push(...minedCandidates(`${c.main_text}\n${c.headings.join("\n")}`, "استُخرج من نص الصفحة", 52));
     for (const d of docs) {

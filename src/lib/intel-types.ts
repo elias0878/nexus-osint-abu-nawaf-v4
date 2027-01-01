@@ -124,6 +124,86 @@ export interface ArchiveProfileRow {
   corroborated: boolean;
 }
 
+export interface EmailRegisteredSite {
+  site: string;
+  category?: string;
+  url?: string | null;
+  username?: string | null;
+  displayName?: string | null;
+  note?: string | null;
+}
+
+export interface EmailIntelItem {
+  entityId: number;
+  email: string;
+  provider: string | null;
+  disposable: boolean;
+  checkedSites: number;
+  registeredSites: EmailRegisteredSite[];
+  gravatar: {
+    exists: boolean;
+    displayName?: string | null;
+    username?: string | null;
+    location?: string | null;
+    bio?: string | null;
+    avatar?: string | null;
+  } | null;
+}
+
+export interface BreachStealerSample {
+  date?: string | null;
+  os?: string | null;
+  ip?: string | null;
+  computer?: string | null;
+  malware?: string | null;
+  topPasswords?: string[];
+  topLogins?: string[];
+}
+
+export interface BreachIntelItem {
+  entityId: number;
+  target: string;
+  targetType: string;
+  exposed: boolean;
+  infostealerCompromised: boolean;
+  stealerRecords: number;
+  totalUserServices: number;
+  totalCorporateServices: number;
+  stealerSamples: BreachStealerSample[];
+  leakcheckCount: number;
+  leakcheckFields: string[];
+  leakcheckSources: { name?: string; date?: string }[];
+  xonBreaches: {
+    name?: string;
+    domain?: string;
+    date?: string;
+    dataClasses?: string[];
+    passwordRisk?: string;
+    records?: number;
+  }[];
+  pastesCount: number;
+  publicGists: string[];
+}
+
+export interface ExtractedPostSample {
+  platform: string;
+  handle: string;
+  text: string;
+  url?: string | null;
+  at?: string | null;
+  likes?: number | null;
+  replies?: number | null;
+  views?: number | null;
+}
+
+export interface ExtractedIntelSummary {
+  kunyas: string[];
+  roles: string[];
+  facts: { kind: string; label?: string; value: string; source: string; quote?: string }[];
+  gitAuthors: { user: string; name: string; email: string; commits: number; ownership?: string }[];
+  recentPosts: ExtractedPostSample[];
+}
+
 export interface SummaryDTO {
   target: {
     seed: string;
@@ -139,6 +219,9 @@ export interface SummaryDTO {
   friends: { id: number; type: string; value: string; relation: string; relevance: number }[];
   content: { tweets: number; replies: number; comments: number; media: number; archived: number };
   links: { domains: string[]; ips: string[]; urls: number };
+  emailIntel?: EmailIntelItem[];
+  breachIntel?: BreachIntelItem[];
+  extractedIntel?: ExtractedIntelSummary;
   /** حد الإثبات المطبّق (قابل للتخصيص) */
   verifiedThreshold: number;
   /** بيانات دون حد الإثبات — تُعرض في قسم «غير مثبت» منفصل */

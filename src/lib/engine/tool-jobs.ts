@@ -1,164 +1,206 @@
-// إدارة الأدوات الداخلية: تثبيت / إعادة تثبيت / اختبار / تحقّق — تُنفَّذ داخل الطلب نفسه (متوافق serverless:
-// المهام الخلفية تُقتل فور إرجاع الرد على Vercel، لذا ننتظر الإنهاء ونعيد النتيجة النهائية).
-// الحالة تُحفظ في قاعدة البيانات (settings) فتبقى بين النسخ، والبيئة تُستأنف عند أول استخدام.
-import { detectTools, EXTERNAL_TOOLS } from "./external";
-import { installMany, installRuntimeTool, loadState, probeTool, RUNTIME_TOOLS, runtimeToolOf, testRuntimeTool } from "./runtime-tools";
+// مدير حزم الاستخبارات القابلة للتنزيل (ترقية v4):
+// استُبدلت حزم Python/Perl الثقيلة (350MB في /tmp) بـ 10 حزم استخبارات خفيفة وسريعة (<2MB إجمالاً)،
+// تُحفظ حالتها في قاعدة البيانات وتظهر مباشرة كوحدات مستقلة في التحقيقات و RunModal والصفحة الرئيسية.
+import { randomUUID } from "node:crypto";
+import {
+  DOWNLOADABLE_PACKS,
+  PACKS_CACHE_DIR,
+  findPack,
+  installPack,
+  loadPacksState,
+  runPackSandboxTest,
+  togglePack,
+  uninstallPack,
+} from "./downloadable-packs";
 
-export type JobKind = "install" | "reinstall" | "test" | "verify";
-export type JobState = "running" | "ok" | "fail";
+export type JobKind = "install" | "reinstall" | "uninstall" | "toggle" | "test" | "verify";
+export type JobState = "running" | "ok" | "error";
+
 export interface ToolJob {
   id: string;
   bin: string;
-  name: string;
   kind: JobKind;
   state: JobState;
-  message: string;
-  output: string;
-  startedAt: number;
-  endedAt?: number;
+  startedAt: string;
+  finishedAt?: string;
+  durationMs?: number;
+  actor: string;
+  lines: string[];
+  error?: string;
+  sandboxResult?: unknown;
 }
 
-/** سجل قصير للعرض فقط — النتائج النهائية تُعاد في رد الطلب */
-const JOBS = new Map<string, ToolJob>();
-const MAX_JOBS = 40;
-
-function prune() {
-  const cut = Date.now() - 30 * 60_000;
-  for (const [id, j] of JOBS) if (j.endedAt && j.endedAt < cut) JOBS.delete(id);
-  while (JOBS.size > MAX_JOBS) JOBS.delete(JOBS.keys().next().value as string);
-}
-
-export function newJob(bin: string, kind: JobKind, by: string): ToolJob {
-  const rt = runtimeToolOf(bin);
-  const ext = EXTERNAL_TOOLS.find((t) => t.bin === bin);
-  if (!rt && !ext) throw new Error("أداة غير معروفة");
-  prune();
-  const job: ToolJob = {
-    id: `${bin}-${Date.now().toString(36)}`,
-    bin,
-    name: rt?.name ?? ext?.name ?? bin,
-    kind,
-    state: "running",
-    message: `بدأ ${kind} — بواسطة ${by}`,
-    output: "",
-    startedAt: Date.now(),
-  };
-  JOBS.set(job.id, job);
-  return job;
-}
-
-/**
- * ينفّذ الإجراء وينتظر إنهاءه (سقف زمني داخلي) — يعيد المهمة بحالتها النهائية.
- * التثبيت الأول يحتاج تنزيل Python المحمول (≈34MB) ثم pip؛ الاستدعاء على Vercel مسموح حتى 300ث.
- */
-export async function runJob(bin: string, kind: JobKind, by: string, budgetMs = 260_000): Promise<ToolJob> {
-  const job = newJob(bin, kind, by);
-  const log = (txt: string) => {
-    job.output = `${job.output}${txt}\n`.slice(-12000);
-  };
-  const t0 = Date.now();
-  log(`▶ ${kind} ${job.name} (${bin}) — ${new Date().toLocaleString("ar")}`);
-  try {
-    let timer: NodeJS.Timeout | undefined;
-    const timeout = new Promise<never>((_, rej) => {
-      timer = setTimeout(() => rej(new Error(`تجاوز السقف الزمني (${Math.round(budgetMs / 1000)}ث) — أعد المحاولة`)), budgetMs);
-    });
-    const work =
-      kind === "install" || kind === "reinstall"
-        ? installRuntimeTool(bin, kind, log)
-        : testRuntimeTool(bin, kind === "verify", log);
-    const r = await Promise.race([work, timeout]).finally(() => clearTimeout(timer));
-    job.state = r.ok ? "ok" : "fail";
-    job.message = r.message;
-    log(`\n${r.ok ? "✓ نجحت" : "✕ فشلت"} — ${((Date.now() - t0) / 1000).toFixed(1)}s`);
-  } catch (e) {
-    job.state = "fail";
-    job.message = e instanceof Error ? e.message : String(e);
-    log(`✕ ${job.message}`);
-  } finally {
-    job.endedAt = Date.now();
-    detectTools(true);
-  }
-  return job;
-}
-
-/* =============================== التثبيت المتوازي / دفعات =============================== */
-
-/** تثبيت عدة أدوات بالتوازي (سقف 3) — كل أداة من نوع مختلف أو متوافقة، مع تثبيت مشترك للبيئة */
-export async function runBatch(
-  bins: string[],
-  kind: "install" | "reinstall",
-  by: string,
-  budgetMs = 270_000,
-): Promise<{ ok: boolean; results: { bin: string; ok: boolean; message: string }[] }> {
-  // ترتيب ذكي: ثنائيات file أولاً (خفيفة، لا تتنافس على مساحة uv)، ثم github، ثم script، ثم pypi الأثقل
-  const kindRank: Record<string, number> = { file: 0, github: 1, script: 2, pypi: 3 };
-  const uniq = [...new Set(bins)]
-    .filter((b) => runtimeToolOf(b) || EXTERNAL_TOOLS.some((t) => t.bin === b))
-    .sort((a, b) => (kindRank[runtimeToolOf(a)?.kind ?? "pypi"] ?? 3) - (kindRank[runtimeToolOf(b)?.kind ?? "pypi"] ?? 3));
-  if (!uniq.length) return { ok: false, results: [] };
-  // تثبيت جماعي بحلّ واحد (أقل سعة وأسرع) — ثم استئناف فردي لأي أداة لم تُنشأ
-  const t0 = Date.now();
-  const job = newJob(uniq[0], kind, by);
-  JOBS.set(job.id, job);
-  const log = (txt: string) => { job.output = `${job.output}${txt}\n`.slice(-12000); };
-  job.state = "running";
-  let results: { bin: string; ok: boolean; message: string }[] = [];
-  try {
-    const timeout = new Promise<never>((_, rej) => setTimeout(() => rej(new Error("تجاوز سقف الدفعة — أعد المحاولة")), budgetMs));
-    const work = installMany(uniq, kind === "reinstall", log);
-    const all = await Promise.race([work, timeout]);
-    results = all.map((r) => ({ bin: r.bin, ok: r.ok, message: r.message }));
-    // ضمان: أي أداة فاشلة لها محاولة فردية أخيرة (بمساحة ما تبقى)
-    for (const r of results.filter((x) => !x.ok)) {
-      const left = Math.max(45_000, budgetMs - (Date.now() - t0));
-      if (left < 50_000) break;
-      const j2 = await runJob(r.bin, kind, by, Math.min(left, 120_000));
-      r.ok = j2.state === "ok";
-      r.message = j2.message;
-    }
-    job.state = results.every((r) => r.ok) ? "ok" : "fail";
-    job.message = `دفعة ${uniq.length}: ${results.filter((r) => r.ok).length}/${results.length} ناجحة`;
-  } catch (e) {
-    job.state = "fail";
-    job.message = e instanceof Error ? e.message : String(e);
-  }
-  job.endedAt = Date.now();
-  log(`\n${job.state === "ok" ? "✓" : "✕"} ${job.message} — ${((Date.now() - t0) / 1000).toFixed(0)}s`);
-  detectTools(true);
-  return { ok: results.length > 0 && results.every((r) => r.ok), results };
-}
-
-export function listJobs(): ToolJob[] {
-  prune();
-  return [...JOBS.values()].sort((a, b) => b.startedAt - a.startedAt).slice(0, 30);
-}
+const g = globalThis as typeof globalThis & { __nexusToolJobs?: Map<string, ToolJob> };
+const JOBS = (g.__nexusToolJobs ??= new Map());
 
 export function getJob(id: string): ToolJob | undefined {
   return JOBS.get(id);
 }
 
-/** حالة كل أداة: كشف حي + سجل التثبيت في قاعدة البيانات + إمكانية التثبيت الآلي */
-export async function toolsStatus() {
-  const bins = detectTools(true);
-  const state = await loadState();
-  return EXTERNAL_TOOLS.map((t) => {
-    const rt = runtimeToolOf(t.bin);
-    const live = bins[t.bin] ?? null;
-    const rec = state[t.bin];
+export function listJobs(bin?: string): ToolJob[] {
+  const all = [...JOBS.values()].sort((a, b) => b.startedAt.localeCompare(a.startedAt));
+  return bin ? all.filter((j) => j.bin === bin).slice(0, 8) : all.slice(0, 40);
+}
+
+export async function runJob(
+  idOrBin: string,
+  kind: JobKind,
+  actor: string,
+  extra?: { sampleInput?: string; sampleType?: string; enabled?: boolean },
+): Promise<ToolJob> {
+  const pack = findPack(idOrBin);
+  if (!pack) throw new Error(`حزمة غير معروفة: ${idOrBin}`);
+
+  const job: ToolJob = {
+    id: randomUUID(),
+    bin: pack.id,
+    kind,
+    state: "running",
+    startedAt: new Date().toISOString(),
+    actor,
+    lines: [],
+  };
+  JOBS.set(job.id, job);
+  if (JOBS.size > 80) {
+    const oldest = [...JOBS.values()].sort((a, b) => a.startedAt.localeCompare(b.startedAt))[0];
+    if (oldest && oldest.state !== "running") JOBS.delete(oldest.id);
+  }
+
+  const push = (m: string) => {
+    job.lines.push(`[${new Date().toISOString().slice(11, 19)}] ${m}`);
+  };
+  const t0 = Date.now();
+  try {
+    if (kind === "install" || kind === "reinstall") {
+      push(`بدء ${kind === "reinstall" ? "إعادة تثبيت" : "تثبيت"} «${pack.titleAr}»…`);
+      const res = await installPack(pack.id);
+      push(res.detail);
+      push(`تم تسجيل الوحدة (${pack.id}) في محرك العمليات و RunModal والصفحة الرئيسية.`);
+      job.state = "ok";
+    } else if (kind === "uninstall") {
+      push(`إزالة حزمة «${pack.titleAr}»…`);
+      await uninstallPack(pack.id);
+      push(`أُزيلت الحزمة وأُلغي تفعيلها من العمليات التلقائية.`);
+      job.state = "ok";
+    } else if (kind === "toggle") {
+      const res = await togglePack(pack.id, extra?.enabled);
+      push(res.entry.enabled ? `✓ فُعّلت الوحدة (${pack.id}) للعمل في التحقيقات` : `⏸ عُطّلت الوحدة (${pack.id}) مؤقتاً`);
+      job.state = "ok";
+    } else if (kind === "verify") {
+      const st = await loadPacksState(true);
+      const entry = st[pack.id];
+      if (!entry?.installed) throw new Error("الحزمة غير مثبّتة بعد — اضغط «تثبيت» أولاً");
+      push(`✓ الحزمة مثبّتة (${entry.version ?? "4.0.0"}) · عدد القواعد: ${entry.rulesCount ?? 1} · الحالة: ${entry.enabled !== false ? "مفعّلة" : "معطّلة"}`);
+      job.state = "ok";
+    } else if (kind === "test") {
+      const inp = extra?.sampleInput?.trim() || pack.sampleInput;
+      push(`اختبار تشغيلي حيّ لوحدة (${pack.id}) على الهدف التجريبي: «${inp}»…`);
+      const res = await runPackSandboxTest(pack.id, extra?.sampleInput, extra?.sampleType);
+      job.sandboxResult = res;
+      if (!res.ok) throw new Error(res.error ?? "فشل الاختبار الحي");
+      push(`✓ نجح الفحص خلال ${(res.durationMs / 1000).toFixed(2)}ث — استُخرج ${res.candidatesCount} مرشّح.`);
+      job.state = "ok";
+    }
+  } catch (e) {
+    job.state = "error";
+    job.error = e instanceof Error ? e.message : String(e);
+    push(`✗ خطأ: ${job.error}`);
+  } finally {
+    job.finishedAt = new Date().toISOString();
+    job.durationMs = Date.now() - t0;
+  }
+  return job;
+}
+
+export async function runBatch(
+  targets: string[],
+  kind: "install" | "reinstall" | "uninstall",
+  actor: string,
+): Promise<{ ok: boolean; results: { bin: string; ok: boolean; error?: string; durationMs?: number }[] }> {
+  const results: { bin: string; ok: boolean; error?: string; durationMs?: number }[] = [];
+  for (const b of targets) {
+    const j = await runJob(b, kind, actor);
+    results.push({ bin: b, ok: j.state === "ok", error: j.error, durationMs: j.durationMs });
+  }
+  return { ok: results.every((r) => r.ok), results };
+}
+
+export interface ToolStatusRow {
+  id: string;
+  bin: string;
+  name: string;
+  titleAr: string;
+  badge: string;
+  category: string;
+  catalog: number[];
+  accepts: string[];
+  method: string;
+  sizeNote: string;
+  description: string;
+  sampleInput: string;
+  sampleType: string;
+  installed: boolean;
+  enabled: boolean;
+  managed: boolean;
+  path: string | null;
+  source: "pack" | "none";
+  version: string | null;
+  rulesCount: number;
+  installedAt: string | null;
+  lastTestAt: string | null;
+  lastTestOk: boolean | null;
+  lastTestNote: string | null;
+  installable: boolean;
+  running: ToolJob | null;
+  lastJob: ToolJob | null;
+}
+
+export async function toolsStatus(): Promise<ToolStatusRow[]> {
+  const st = await loadPacksState();
+  return DOWNLOADABLE_PACKS.map((p) => {
+    const e = st[p.id];
+    const jobs = listJobs(p.id);
+    const running = jobs.find((j) => j.state === "running") ?? null;
+    const installed = Boolean(e?.installed);
+    const enabled = Boolean(e?.installed && e.enabled !== false);
     return {
-      bin: t.bin,
-      name: t.name,
-      catalog: t.catalog,
-      accepts: t.accepts,
-      install: rt?.reference ?? t.install,
-      installed: Boolean(live),
-      path: live,
-      canInstall: Boolean(rt),
-      recorded: rec ? { role: rec.role, at: rec.at, version: rec.version } : null,
-      live,
+      id: p.id,
+      bin: p.id,
+      name: p.name,
+      titleAr: p.titleAr,
+      badge: p.badge,
+      category: p.category,
+      catalog: p.catalogIds,
+      accepts: p.accepts,
+      method: "native-pack",
+      sizeNote: p.sizeEstimate,
+      description: p.description,
+      sampleInput: p.sampleInput,
+      sampleType: p.sampleType,
+      installed,
+      enabled,
+      managed: installed,
+      path: installed ? `nexus-pack://${p.id}` : null,
+      source: installed ? "pack" : "none",
+      version: e?.version ?? null,
+      rulesCount: e?.rulesCount ?? 0,
+      installedAt: e?.installedAt ?? null,
+      lastTestAt: e?.lastTestAt ?? null,
+      lastTestOk: e?.lastTestOk ?? null,
+      lastTestNote: e?.lastTestNote ?? null,
+      installable: true,
+      running,
+      lastJob: jobs[0] ?? null,
     };
   });
 }
 
-export { probeTool, loadState, RUNTIME_TOOLS };
+export function toolsEnvSnapshot() {
+  return {
+    root: PACKS_CACHE_DIR,
+    engine: "NEXUS Native & WASM Packs v4 (Zero Hosting Bloat)",
+    node: process.version,
+    platform: `${process.platform}/${process.arch}`,
+    totalPacks: DOWNLOADABLE_PACKS.length,
+  };
+}

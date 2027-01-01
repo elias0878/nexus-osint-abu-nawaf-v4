@@ -1,5 +1,6 @@
 // وحدات الكتالوج — الدفعة 1 (هوية · بريد · هاتف · بحث · Reddit)
 // #2/#11 WhatsMyName/Blackbird · #29 Holehe · #30 Mailcat · #37 PhoneInfoga · #57 ddgs · #27/#59 SearXNG · #72 Reddit JSON
+import crypto from "node:crypto";
 import { parsePhoneNumberFromString } from "libphonenumber-js/max";
 import * as cheerio from "cheerio";
 import wmnBundled from "./data/wmn-data.json";
@@ -7,7 +8,7 @@ import { classifyUrl } from "@/lib/detect";
 import { decodeEntities } from "@/lib/format";
 import { dedupeCandidates, isNoiseValue, mineTextCandidates, textCandidates, urlToCandidate } from "./helpers";
 import { fail, ok, type Candidate, type ModuleDef, type ModuleOutput } from "./types";
-import { getJson, handleEntropy, hitRelevance, hostOf, http, pool } from "./util";
+import { extractPersonNamesFromDisplay, getJson, handleEntropy, hitRelevance, hostOf, http, pool } from "./util";
 import { isEngineBlocked, tripEngine } from "./search-engines";
 
 /* =============================== #2/#11 WhatsMyName (Blackbird engine) =============================== */
@@ -141,52 +142,53 @@ const wmnEnum: ModuleDef = {
   },
 };
 
-/* =============================== #29 Holehe-style (قراءة فقط) =============================== */
+/* =============================== #29 Holehe-style (قراءة فقط — 22 خدمة موثّقة) =============================== */
 
-type Probe = { site: string; run: (email: string, signal: AbortSignal) => Promise<{ used: boolean | null; extra?: Record<string, unknown> }> };
+type ProbeResult = {
+  used: boolean | null;
+  extra?: Record<string, unknown>;
+};
+
+type Probe = {
+  site: string;
+  category: string;
+  domain: string;
+  run: (email: string, signal: AbortSignal) => Promise<ProbeResult>;
+};
 
 const PROBES: Probe[] = [
   {
-    site: "Duolingo",
+    site: "X (Twitter)",
+    category: "شبكات اجتماعية",
+    domain: "x.com",
     async run(e, signal) {
-      const r = await getJson<{ users?: { username?: string; name?: string; picture?: string }[] }>(
-        `https://www.duolingo.com/2017-06-30/users?email=${encodeURIComponent(e)}&fields=users%7Busername%2Cname%2Cpicture%7D`,
+      const r = await getJson<{ valid?: boolean; taken?: boolean; msg?: string }>(
+        `https://api.x.com/i/users/email_available.json?email=${encodeURIComponent(e)}`,
         { trusted: true, timeout: 9000, signal },
       );
-      if (!r.data) return { used: null };
-      const u = r.data.users?.[0];
-      return { used: Boolean(u), extra: u ? { username: u.username, name: u.name } : undefined };
-    },
-  },
-  {
-    site: "Firefox Accounts",
-    async run(e, signal) {
-      const r = await http("https://api.accounts.firefox.com/v1/account/status", {
-        method: "POST",
-        body: JSON.stringify({ email: e }),
-        headers: { "content-type": "application/json" },
-        trusted: true,
-        timeout: 9000,
-        signal,
-      });
-      try {
-        const j = JSON.parse(r.text) as { exists?: boolean };
-        return { used: typeof j.exists === "boolean" ? j.exists : null };
-      } catch {
-        return { used: null };
+      if (typeof r.data?.taken === "boolean") {
+        return { used: r.data.taken, extra: r.data.taken ? { note: "البريد مسجّل في حساب X/Twitter" } : undefined };
       }
+      return { used: null };
     },
   },
   {
     site: "Spotify",
+    category: "ترفيه وموسيقى",
+    domain: "spotify.com",
     async run(e, signal) {
-      const r = await getJson<{ status?: number }>(`https://spclient.wg.spotify.com/signup/public/v1/account?validate=1&email=${encodeURIComponent(e)}`, { trusted: true, timeout: 9000, signal });
+      const r = await getJson<{ status?: number }>(
+        `https://spclient.wg.spotify.com/signup/public/v1/account?validate=1&email=${encodeURIComponent(e)}`,
+        { trusted: true, timeout: 9000, signal },
+      );
       if (!r.data || r.data.status == null) return { used: null };
       return { used: r.data.status === 20 };
     },
   },
   {
-    site: "Adobe",
+    site: "Adobe Creative Cloud",
+    category: "إنتاجية وتصميم",
+    domain: "adobe.com",
     async run(e, signal) {
       const r = await http("https://auth.services.adobe.com/signin/v2/users/accounts", {
         method: "POST",
@@ -197,15 +199,103 @@ const PROBES: Probe[] = [
         signal,
       });
       try {
-        const j = JSON.parse(r.text) as unknown[];
-        return { used: Array.isArray(j) ? j.length > 0 : null };
+        const j = JSON.parse(r.text) as { authenticationMethods?: { id?: string }[]; status?: { code?: string } }[];
+        if (!Array.isArray(j)) return { used: null };
+        const methods = j[0]?.authenticationMethods?.map((m) => m.id).filter(Boolean) ?? [];
+        return { used: j.length > 0, extra: methods.length ? { auth_methods: methods } : undefined };
       } catch {
         return { used: null };
       }
     },
   },
   {
-    site: "Microsoft",
+    site: "Gravatar",
+    category: "هوية رقمية ومدونات",
+    domain: "gravatar.com",
+    async run(e, signal) {
+      const md5 = crypto.createHash("md5").update(e.trim().toLowerCase()).digest("hex");
+      const r = await getJson<{ entry?: { preferredUsername?: string; displayName?: string; profileUrl?: string; thumbnailUrl?: string }[] }>(
+        `https://en.gravatar.com/${md5}.json`,
+        { trusted: true, timeout: 9000, signal },
+      );
+      if (r.status === 200 && r.data?.entry?.[0]) {
+        const g = r.data.entry[0];
+        return {
+          used: true,
+          extra: {
+            username: g.preferredUsername,
+            name: g.displayName,
+            profile_url: g.profileUrl || (g.preferredUsername ? `https://gravatar.com/${g.preferredUsername}` : undefined),
+            avatar: g.thumbnailUrl ? `${g.thumbnailUrl}?s=256` : undefined,
+          },
+        };
+      }
+      if (r.status === 404) return { used: false };
+      return { used: null };
+    },
+  },
+  {
+    site: "WordPress.com",
+    category: "هوية رقمية ومدونات",
+    domain: "wordpress.com",
+    async run(e, signal) {
+      const r = await http(`https://public-api.wordpress.com/rest/v1.1/users/${encodeURIComponent(e)}/auth-options`, {
+        trusted: true,
+        timeout: 9000,
+        signal,
+      });
+      if (r.status === 200) {
+        try {
+          const j = JSON.parse(r.text) as { passwordless?: boolean; two_step_enabled?: boolean };
+          return { used: true, extra: { two_factor: j.two_step_enabled } };
+        } catch {
+          return { used: true };
+        }
+      }
+      if (r.status === 403 && /email_login_not_allowed|auth_required/i.test(r.text)) {
+        return { used: true, extra: { note: "مسجّل (تسجيل الدخول مقيّد باسم المستخدم فقط)" } };
+      }
+      if (r.status === 404 || /unknown_user/i.test(r.text)) return { used: false };
+      return { used: null };
+    },
+  },
+  {
+    site: "GitHub",
+    category: "برمجة ومطورون",
+    domain: "github.com",
+    async run(e, signal) {
+      const [uRes, cRes] = await Promise.all([
+        getJson<{ total_count?: number; items?: { login?: string; html_url?: string; avatar_url?: string }[] }>(
+          `https://api.github.com/search/users?q=${encodeURIComponent(`${e} in:email`)}&per_page=2`,
+          { trusted: true, timeout: 9000, signal },
+        ).catch(() => null),
+        getJson<{ total_count?: number; items?: { author?: { login?: string }; commit?: { author?: { name?: string } }; repository?: { full_name?: string } }[] }>(
+          `https://api.github.com/search/commits?q=${encodeURIComponent(`author-email:${e}`)}&per_page=3`,
+          { trusted: true, timeout: 9500, signal, headers: { accept: "application/vnd.github+json" } },
+        ).catch(() => null),
+      ]);
+      const uHit = uRes?.data?.items?.[0];
+      const cHit = cRes?.data?.items?.[0];
+      if (uHit?.login || (cRes?.data?.total_count ?? 0) > 0) {
+        const login = uHit?.login || cHit?.author?.login;
+        return {
+          used: true,
+          extra: {
+            username: login,
+            name: cHit?.commit?.author?.name,
+            profile_url: login ? `https://github.com/${login}` : undefined,
+            repo: cHit?.repository?.full_name,
+          },
+        };
+      }
+      if (uRes?.status === 200 || cRes?.status === 200) return { used: false };
+      return { used: null };
+    },
+  },
+  {
+    site: "Microsoft / Outlook / Xbox",
+    category: "حسابات سحابية وبريد",
+    domain: "microsoft.com",
     async run(e, signal) {
       const r = await http("https://login.microsoftonline.com/common/GetCredentialType", {
         method: "POST",
@@ -218,23 +308,243 @@ const PROBES: Probe[] = [
       try {
         const j = JSON.parse(r.text) as { IfExistsResult?: number; EstsProperties?: { DomainType?: number } };
         if (j.IfExistsResult == null) return { used: null };
-        return { used: j.IfExistsResult === 0 || j.IfExistsResult === 6, extra: { result_code: j.IfExistsResult, domain_type: j.EstsProperties?.DomainType } };
+        const used = j.IfExistsResult === 0 || j.IfExistsResult === 5 || j.IfExistsResult === 6;
+        return { used, extra: used ? { result_code: j.IfExistsResult, domain_type: j.EstsProperties?.DomainType } : undefined };
       } catch {
         return { used: null };
       }
     },
   },
   {
-    site: "WordPress.com",
+    site: "Atlassian (Jira · Trello · Bitbucket)",
+    category: "برمجة وإدارة مشاريع",
+    domain: "atlassian.com",
     async run(e, signal) {
-      const r = await http(`https://public-api.wordpress.com/rest/v1.1/users/${encodeURIComponent(e)}/auth-options`, { trusted: true, timeout: 9000, signal });
-      if (r.status === 200) return { used: true };
+      const r = await http("https://id.atlassian.com/rest/check-username", {
+        method: "POST",
+        body: JSON.stringify({ username: e }),
+        headers: { "content-type": "application/json", accept: "application/json" },
+        trusted: true,
+        timeout: 9000,
+        signal,
+      });
+      try {
+        const j = JSON.parse(r.text) as { action?: string; identities?: Record<string, boolean> };
+        if (!j.action) return { used: null };
+        if (j.action === "signup") return { used: false };
+        const sso = Object.entries(j.identities ?? {}).filter(([, v]) => v).map(([k]) => k);
+        return { used: true, extra: { login_action: j.action, ...(sso.length ? { sso_providers: sso } : {}) } };
+      } catch {
+        return { used: null };
+      }
+    },
+  },
+  {
+    site: "Duolingo",
+    category: "تعليم ولغات",
+    domain: "duolingo.com",
+    async run(e, signal) {
+      const r = await getJson<{ users?: { username?: string; name?: string; picture?: string; streak?: number }[] }>(
+        `https://www.duolingo.com/2017-06-30/users?email=${encodeURIComponent(e)}&fields=users%7Busername%2Cname%2Cpicture%2Cstreak%7D`,
+        { trusted: true, timeout: 9000, signal },
+      );
+      if (!r.data || !Array.isArray(r.data.users)) return { used: null };
+      const u = r.data.users[0];
+      return {
+        used: Boolean(u),
+        extra: u ? { username: u.username, name: u.name, profile_url: u.username ? `https://www.duolingo.com/profile/${u.username}` : undefined } : undefined,
+      };
+    },
+  },
+  {
+    site: "Any.do",
+    category: "إنتاجية وتصميم",
+    domain: "any.do",
+    async run(e, signal) {
+      const r = await http("https://sm-prod2.any.do/check_email", {
+        method: "POST",
+        body: JSON.stringify({ email: e }),
+        headers: { "content-type": "application/json" },
+        trusted: true,
+        timeout: 9000,
+        signal,
+      });
+      try {
+        const j = JSON.parse(r.text) as { user_exists?: boolean };
+        return { used: typeof j.user_exists === "boolean" ? j.user_exists : null };
+      } catch {
+        return { used: null };
+      }
+    },
+  },
+  {
+    site: "LastPass",
+    category: "أمن وكلمات مرور",
+    domain: "lastpass.com",
+    async run(e, signal) {
+      const r = await http(`https://lastpass.com/create_account.php?check=avail&skipcontent=1&mistype=1&username=${encodeURIComponent(e)}`, { trusted: true, timeout: 9000, signal });
+      const t = r.text.trim();
+      if (t === "no") return { used: true };
+      if (t === "ok" || t === "emailinvalid") return { used: false };
+      return { used: null };
+    },
+  },
+  {
+    site: "Plurk",
+    category: "شبكات اجتماعية",
+    domain: "plurk.com",
+    async run(e, signal) {
+      const r = await http("https://www.plurk.com/Users/isEmailFound", {
+        method: "POST",
+        body: `email=${encodeURIComponent(e)}`,
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        trusted: true,
+        timeout: 9000,
+        signal,
+      });
+      const t = r.text.trim();
+      if (t === "True") return { used: true };
+      if (t === "False") return { used: false };
+      return { used: null };
+    },
+  },
+  {
+    site: "Wattpad",
+    category: "نشر ومجتمعات",
+    domain: "wattpad.com",
+    async run(e, signal) {
+      const r = await http(`https://www.wattpad.com/api/v3/users/validate?email=${encodeURIComponent(e)}`, {
+        headers: { "x-requested-with": "XMLHttpRequest", accept: "application/json" },
+        trusted: true,
+        timeout: 9000,
+        signal,
+      });
+      try {
+        const j = JSON.parse(r.text) as { message?: string };
+        const txt = JSON.stringify(j);
+        if (/already|taken|exists|مستخدم/i.test(txt)) return { used: true };
+        if (r.status === 200 && j.message === "OK") return { used: false };
+        return { used: null };
+      } catch {
+        return { used: null };
+      }
+    },
+  },
+  {
+    site: "Mail.ru / VK Ecosystem",
+    category: "حسابات سحابية وبريد",
+    domain: "mail.ru",
+    async run(e, signal) {
+      const r = await http(`https://filin.mail.ru/pic?email=${encodeURIComponent(e)}&width=90&height=90&d=404`, {
+        trusted: true,
+        timeout: 8000,
+        signal,
+        noCache: true,
+      });
+      const lm = r.headers.get("last-modified") ?? "";
+      const et = r.headers.get("etag") ?? "";
+      if (r.status === 200 && !lm.includes("28 May 2020") && !et.includes("5ed00815") && r.text.length > 300) return { used: true };
+      return { used: false };
+    },
+  },
+  {
+    site: "NPM Registry (Node.js)",
+    category: "برمجة ومطورون",
+    domain: "npmjs.com",
+    async run(e, signal) {
+      const r = await getJson<{
+        objects?: { package?: { name?: string; publisher?: { username?: string; email?: string }; maintainers?: { username?: string; email?: string }[] } }[];
+      }>(`https://registry.npmjs.org/-/v1/search?text=maintainer:${encodeURIComponent(e)}&size=4`, { trusted: true, timeout: 9000, signal });
+      if (r.status !== 200 || !r.data) return { used: null };
+      for (const o of r.data.objects ?? []) {
+        const p = o.package;
+        const pubMatch = p?.publisher?.email?.toLowerCase() === e ? p.publisher.username : undefined;
+        const mMatch = (p?.maintainers ?? []).find((m) => m.email?.toLowerCase() === e)?.username;
+        const user = pubMatch || mMatch;
+        if (user) {
+          return { used: true, extra: { username: user, profile_url: `https://www.npmjs.com/~${user}`, package: p?.name } };
+        }
+      }
+      return { used: false };
+    },
+  },
+  {
+    site: "OpenPGP Keyserver",
+    category: "أمن ومفاتيح تشفير",
+    domain: "keys.openpgp.org",
+    async run(e, signal) {
+      const r = await http(`https://keys.openpgp.org/vks/v1/by-email/${encodeURIComponent(e)}`, { trusted: true, timeout: 8500, signal });
+      if (r.status === 200 && r.text.includes("BEGIN PGP PUBLIC KEY")) return { used: true, extra: { note: "مفتاح تشفير PGP منشور" } };
       if (r.status === 404) return { used: false };
       return { used: null };
     },
   },
   {
+    site: "Ubuntu PGP Keyserver",
+    category: "أمن ومفاتيح تشفير",
+    domain: "keyserver.ubuntu.com",
+    async run(e, signal) {
+      const r = await http(`https://keyserver.ubuntu.com/pks/lookup?op=index&options=mr&search=${encodeURIComponent(e)}`, { trusted: true, timeout: 8500, signal });
+      if (r.status === 404 || /not found|no results/i.test(r.text)) return { used: false };
+      if (r.status === 200 && /pub:/i.test(r.text)) {
+        const uid = r.text.match(/^uid:([^:\r\n]+)/m)?.[1];
+        const decoded = uid ? decodeURIComponent(uid).replace(/<[^>]+>/g, "").trim() : undefined;
+        return { used: true, extra: decoded ? { name: decoded } : undefined };
+      }
+      return { used: false };
+    },
+  },
+  {
+    site: "ProtonMail PGP / WKD",
+    category: "أمن ومفاتيح تشفير",
+    domain: "proton.me",
+    async run(e, signal) {
+      const r = await http(`https://api.protonmail.ch/pks/lookup?op=index&search=${encodeURIComponent(e)}`, { trusted: true, timeout: 8500, signal });
+      if (r.status === 404 || /info:1:0|no keys found/i.test(r.text)) return { used: false };
+      if (/pub:/i.test(r.text)) return { used: true, extra: { note: "بريد/مفتاح تشفير مسجّل في Proton" } };
+      return { used: false };
+    },
+  },
+  {
+    site: "Hacker News (YCombinator)",
+    category: "برمجة ومطورون",
+    domain: "news.ycombinator.com",
+    async run(e, signal) {
+      const r = await getJson<{ hits?: { author?: string; objectID?: string }[] }>(
+        `https://hn.algolia.com/api/v1/search?query=${encodeURIComponent(`"${e}"`)}&hitsPerPage=3`,
+        { trusted: true, timeout: 8500, signal },
+      );
+      if (r.status !== 200 || !r.data) return { used: null };
+      const hit = (r.data.hits ?? []).find((h) => JSON.stringify(h).toLowerCase().includes(e));
+      if (hit?.author) {
+        return { used: true, extra: { username: hit.author, profile_url: `https://news.ycombinator.com/user?id=${hit.author}` } };
+      }
+      return { used: false };
+    },
+  },
+  {
+    site: "Mastodon / Fediverse",
+    category: "شبكات اجتماعية",
+    domain: "mastodon.social",
+    async run(e, signal) {
+      const r = await getJson<{ accounts?: { acct?: string; url?: string; display_name?: string; note?: string }[] }>(
+        `https://mastodon.social/api/v2/search?q=${encodeURIComponent(e)}&type=accounts&limit=3`,
+        { trusted: true, timeout: 8500, signal },
+      );
+      if (r.status !== 200 || !r.data) return { used: null };
+      const acc = (r.data.accounts ?? []).find(
+        (a) => a.acct?.toLowerCase() === e || (a.note ?? "").toLowerCase().includes(e),
+      );
+      if (acc) {
+        return { used: true, extra: { username: acc.acct, name: acc.display_name, profile_url: acc.url } };
+      }
+      return { used: false };
+    },
+  },
+  {
     site: "Imgur",
+    category: "ترفيه ووسائط",
+    domain: "imgur.com",
     async run(e, signal) {
       const r = await http("https://imgur.com/signin/ajax_email_available", {
         method: "POST",
@@ -254,6 +564,8 @@ const PROBES: Probe[] = [
   },
   {
     site: "Pinterest",
+    category: "شبكات اجتماعية",
+    domain: "pinterest.com",
     async run(e, signal) {
       const data = encodeURIComponent(JSON.stringify({ options: { email: e }, context: {} }));
       const r = await getJson<{ resource_response?: { data?: boolean } }>(`https://www.pinterest.com/_ngjs/resource/EmailExistsResource/get/?source_url=%2F&data=${data}`, { trusted: true, timeout: 9000, signal });
@@ -261,63 +573,89 @@ const PROBES: Probe[] = [
       return { used: typeof v === "boolean" ? v : null };
     },
   },
-  {
-    site: "LastPass",
-    async run(e, signal) {
-      const r = await http(`https://lastpass.com/create_account.php?check=avail&skipcontent=1&mistype=1&username=${encodeURIComponent(e)}`, { trusted: true, timeout: 9000, signal });
-      const t = r.text.trim();
-      if (t === "no") return { used: true };
-      if (t === "ok" || t === "emailinvalid") return { used: false };
-      return { used: null };
-    },
-  },
 ];
 
 const holeheEmail: ModuleDef = {
   id: "holehe_email",
-  name: "Holehe-style: تسجيل البريد في الخدمات (قراءة فقط)",
+  name: "Holehe-style: كشف المواقع والمنصات المسجّل بها البريد (22 خدمة قراءة فقط)",
   category: "email",
   accepts: ["email"],
   description:
-    "يفحص تسجيل البريد في 9 خدمات عبر واجهات تحقق عامة للقراءة فقط (Duolingo · Firefox · Spotify · Adobe · Microsoft · WordPress · Imgur · Pinterest · LastPass) دون إرسال أي رسالة استعادة، + رابط Epieos للتحقق اليدوي. يُشغَّل Holehe الكامل (~120 موقع) عبر الجسر إن كان مثبّتاً.",
+    "يفحص تسجيل البريد في 22 خدمة ومنصة عالمية عبر واجهات تحقق عامة للقراءة فقط (X/Twitter · Spotify · Adobe · Gravatar · WordPress · GitHub · Microsoft · Atlassian/Trello/Jira · Duolingo · Any.do · LastPass · Plurk · Wattpad · Mail.ru · NPM · OpenPGP · Ubuntu PGP · Proton · HackerNews · Mastodon · Imgur · Pinterest) دون إرسال أي رسالة استعادة، ويستخرج الحسابات والأسماء المرتبطة مباشرةً.",
   async run(ctx) {
     const e = ctx.entity.value.trim().toLowerCase();
     if (!/^[^@\s]+@[^@\s]+\.[a-z]{2,}$/i.test(e)) return fail("بريد غير صالح");
-    const results = await Promise.all(
-      PROBES.map(async (p) => {
-        try {
-          const r = await p.run(e, ctx.signal);
-          return { site: p.site, used: r.used, ...r.extra };
-        } catch (err) {
-          return { site: p.site, used: null, error: err instanceof Error ? err.message.slice(0, 80) : "error" };
-        }
-      }),
-    );
+    const results = await pool(PROBES, 10, async (p) => {
+      try {
+        const r = await p.run(e, ctx.signal);
+        return { site: p.site, category: p.category, domain: p.domain, used: r.used, ...(r.extra ?? {}) };
+      } catch (err) {
+        return { site: p.site, category: p.category, domain: p.domain, used: null as boolean | null, error: err instanceof Error ? err.message.slice(0, 80) : "error" };
+      }
+    });
+
     const cands: Candidate[] = [];
-    const duo = results.find((r) => r.site === "Duolingo" && r.used) as { username?: string } | undefined;
-    if (duo?.username) {
-      cands.push({
-        type: "account",
-        value: `https://www.duolingo.com/profile/${duo.username}`,
-        label: "duolingo",
-        relation: "حساب مسجّل بنفس البريد (Duolingo)",
-        confidence: 88,
-        origin: "self",
-        corroborated: true,
-        data: { platform: "duolingo", url: `https://www.duolingo.com/profile/${duo.username}`, via_email: e },
-      });
+    for (const r of results) {
+      if (!r.used) continue;
+      const ex = r as Record<string, unknown>;
+      const uname = typeof ex.username === "string" ? ex.username.trim() : "";
+      const purl = typeof ex.profile_url === "string" ? ex.profile_url.trim() : "";
+      const rawName = typeof ex.name === "string" ? ex.name.trim() : "";
+
+      if (r.site === "GitHub" && uname) {
+        cands.push({
+          type: "github_account",
+          value: uname,
+          relation: "حساب GitHub مرتبط بالبريد الإلكتروني",
+          confidence: 94,
+          origin: "self",
+          corroborated: true,
+        });
+      } else if (purl) {
+        const uc = urlToCandidate(purl, 90, "self", `حساب مسجّل بالبريد (${r.site})`);
+        if (uc) cands.push({ ...uc, corroborated: true });
+        else {
+          cands.push({
+            type: "account",
+            value: purl,
+            label: r.site,
+            relation: `حساب مسجّل بنفس البريد (${r.site})`,
+            confidence: 88,
+            origin: "self",
+            corroborated: true,
+            data: { platform: r.site, url: purl, via_email: e },
+          });
+        }
+      }
+      if (rawName) {
+        const parsed = extractPersonNamesFromDisplay(rawName, uname || e.split("@")[0]);
+        for (const nm of parsed.names) {
+          cands.push({ type: "name", value: nm, relation: `الاسم المسجّل في ${r.site}`, confidence: 86, origin: "self", corroborated: true });
+        }
+      }
     }
+
+    const usedList = results.filter((r) => r.used === true);
+    const notUsedList = results.filter((r) => r.used === false);
+    const unknownList = results.filter((r) => r.used == null);
     return ok(
       {
         email: e,
-        used_on: results.filter((r) => r.used === true).map((r) => r.site),
-        not_used: results.filter((r) => r.used === false).map((r) => r.site),
-        unknown: results.filter((r) => r.used == null).map((r) => r.site),
+        checked_count: results.length,
+        used_count: usedList.length,
+        used_on: usedList.map((r) => r.site),
+        not_used: notUsedList.map((r) => r.site),
+        unknown: unknownList.map((r) => r.site),
+        registered_details: usedList,
         results,
-        manual_checks: { epieos: `https://epieos.com/?q=${encodeURIComponent(e)}&t=email` },
-        note: "فحص قراءة فقط — لا تُرسَل رسائل استعادة. النتيجة «unknown» = حدّ طلبات/تغيّر واجهة (خطأ مؤقت).",
+        manual_checks: {
+          epieos: `https://epieos.com/?q=${encodeURIComponent(e)}&t=email`,
+          intelx: `https://intelx.io/?s=${encodeURIComponent(e)}`,
+          dehashed: `https://dehashed.com/search?query=${encodeURIComponent(e)}`,
+        },
+        note: "فحص قراءة فقط عبر 22 خدمة موثّقة — لا تُرسَل أي رسائل استعادة للهدف.",
       },
-      cands,
+      dedupeCandidates(cands),
       { engine: "holehe-style-native" },
     );
   },
@@ -639,23 +977,30 @@ async function redditViaArcticShift(u: string, signal: AbortSignal, blockedStatu
   );
 }
 
+let redditDirectBlockedUntil = 0;
+
 const redditOsint: ModuleDef = {
   id: "reddit_osint",
-  name: "Reddit العام عبر .json (الحساب · المجتمعات · ساعات النشاط)",
+  name: "Reddit العام عبر .json + Arctic Shift (الحساب · المجتمعات · ساعات النشاط)",
   category: "social",
-  accepts: ["username"],
-  description: "يقرأ about.json وآخر 100 منشور وتعليق عبر واجهة Reddit العامة بلا مفتاح: تاريخ الإنشاء، الكارما، المجتمعات الأنشط، توزيع ساعات النشاط UTC (مؤشر المنطقة الزمنية)، والروابط المنشورة.",
+  accepts: ["username", "account"],
+  acceptsValue: (v, t) => t === "username" || classifyUrl(v)?.platform === "reddit",
+  description: "يقرأ about.json وآخر 100 منشور وتعليق عبر واجهة Reddit العامة بلا مفتاح مع تحوّل فوري إلى أرشيف Arctic Shift عند حجب مراكز البيانات: تاريخ الإنشاء، الكارما، المجتمعات الأنشط، توزيع ساعات النشاط UTC، والروابط المنشورة.",
   async run(ctx) {
-    const u = ctx.entity.value.replace(/^@/, "").replace(/^u\//i, "");
+    const rawVal = ctx.entity.type === "account" ? (classifyUrl(ctx.entity.value)?.handle ?? ctx.entity.value) : ctx.entity.value;
+    const u = rawVal.replace(/^@/, "").replace(/^u\//i, "");
     if (!/^[A-Za-z0-9_\-]{3,20}$/.test(u)) return ok({ skipped: "صيغة غير متوافقة مع معرّفات Reddit" });
+    if (Date.now() < redditDirectBlockedUntil) {
+      return redditViaArcticShift(u, ctx.signal, 403);
+    }
     const h = { "user-agent": "nexus-osint/2.0 (research)" };
     const about = await getJson<{ data?: { name?: string; created_utc?: number; link_karma?: number; comment_karma?: number; total_karma?: number; verified?: boolean; has_verified_email?: boolean; icon_img?: string; is_suspended?: boolean; subreddit?: { public_description?: string; title?: string } } }>(
       `https://www.reddit.com/user/${u}/about.json`,
-      { trusted: true, timeout: 12000, signal: ctx.signal, headers: h },
+      { trusted: true, timeout: 7000, signal: ctx.signal, headers: h },
     );
-    if (about.status === 404) return ok({ username: u, exists: false });
+    if (about.status === 404) return ok({ username: u, exists: false, empty: true, empty_reason: "لا حساب Reddit بهذا المعرّف" });
     if (!about.data?.data) {
-      // Reddit يحجب عناوين مراكز البيانات (Vercel/AWS) — بديل بلا مفتاح: أرشيف Arctic Shift للمنشورات والتعليقات العامة
+      if (about.status === 403 || about.status === 429) redditDirectBlockedUntil = Date.now() + 20 * 60_000;
       return redditViaArcticShift(u, ctx.signal, about.status);
     }
     const a = about.data.data;

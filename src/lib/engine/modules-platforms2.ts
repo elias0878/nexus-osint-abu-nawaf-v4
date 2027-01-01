@@ -144,12 +144,18 @@ function igvExclusive<T>(fn: () => Promise<T>): Promise<T> {
   igvTail = next.catch(() => undefined);
   return next;
 }
-async function igViewer(h: string, signal: AbortSignal, budgetMs = 45000) {
+let igvCircuitUntil = 0;
+let igvConsecutiveFails = 0;
+
+async function igViewer(h: string, signal: AbortSignal, budgetMs = 16000) {
+  if (Date.now() < igvCircuitUntil) {
+    return { user: null, history: [], error: "الخدمة الوسيطة في تهدئة مؤقتة" };
+  }
   const until = Date.now() + budgetMs;
   const H: Record<string, string> = { "user-agent": UA, referer: `${IGV}/${h}/`, origin: IGV, "accept-language": "en-US,en;q=0.9" };
   const out: { user: IgvUser | null; history: { date: string; followers: number | null; following: number | null; posts: number | null }[]; error?: string } = { user: null, history: [] };
   // 1) الصفحة المخزّنة: سجل العدادات اليومي (CHART_DATA) — مراقبة تغيّر على غرار instagram_monitor
-  const page = await http(`${IGV}/${encodeURIComponent(h)}/`, { timeout: 12000, signal, trusted: true, maxBytes: 600_000, headers: H }).catch(() => null);
+  const page = await http(`${IGV}/${encodeURIComponent(h)}/`, { timeout: 8000, signal, trusted: true, maxBytes: 600_000, headers: H }).catch(() => null);
   const chart = page?.text.match(/var CHART_DATA = (\{[\s\S]*?\});/)?.[1];
   if (chart) {
     try {
@@ -161,32 +167,14 @@ async function igViewer(h: string, signal: AbortSignal, budgetMs = 45000) {
       /* ignore */
     }
   }
-  // 2) جلسات Socket.IO (Engine.IO v4 عبر الاستطلاع الطويل HTTP) — جلسة لكل نوع محتوى بالتوازي (الخادم يغلق الجلسة بعد نتيجة واحدة)
-  // تسلسلي لتفادي حدّ المعدّل (429): القصص + بيانات الحساب أولاً، ثم المنشورات فقط إن كانت للحساب منشورات لم تُرجَع
-  // الخدمة تُسقط الجلسات المتزامنة من نفس العنوان → جلسة واحدة في كل مرة على مستوى العملية + إعادة محاولة بجلسة جديدة
-  const run = async (t: string) => {
-    let r = await igvExclusive(() => igvSession(h, t, H, signal, Math.min(until, Date.now() + 22000)));
-    if (!r.user && !/private|not.?found|غير موجود/i.test(r.error ?? "") && until - Date.now() > 8000) {
-      await new Promise((ok) => setTimeout(ok, 1500));
-      r = await igvExclusive(() => igvSession(h, t, H, signal, until));
-    }
-    return r;
-  };
-  // «stories-posts» أسرع وأشمل (قصص + آخر 12 منشوراً + العدّادات والسيرة)
-  const results = [await run("stories-posts")];
-  const first = results[0].user;
-  // ملاحظة: جلسة ثانية لنفس المعرّف بعد نجاح الأولى تُرفض دائماً («Session ID unknown») → لا تُطلب إلا عند فشل الأولى
-  if (!first && until - Date.now() > 7000) {
-    await new Promise((ok) => setTimeout(ok, 800));
-    const t2 = first ? "stories" : "posts";
-    const end2 = Math.min(until, Date.now() + (first ? 16000 : 22000));
-    let r2 = await igvExclusive(() => igvSession(h, t2, H, signal, end2));
-    // الخادم يُبطل الجلسة الثانية أحياناً («Session ID unknown») → جلسة جديدة بعد مهلة قصيرة
-    if (!r2.user && /HTTP 400|unknown/i.test(r2.error ?? "") && end2 - Date.now() > 6000) {
-      await new Promise((ok) => setTimeout(ok, 2500));
-      r2 = await igvExclusive(() => igvSession(h, t2, H, signal, end2));
-    }
-    results.push(r2);
+  // 2) جلسة سريعة محددة السقف (11ث بدل 45ث) مع قاطع دائرة تلقائي لمنع تعليق الطابور
+  const r1 = await igvExclusive(() => igvSession(h, "stories-posts", H, signal, Math.min(until, Date.now() + 11000)));
+  const results = [r1];
+  if (!r1.user && !/private|not.?found|غير موجود/i.test(r1.error ?? "")) {
+    igvConsecutiveFails++;
+    if (igvConsecutiveFails >= 3) igvCircuitUntil = Date.now() + 4 * 60_000;
+  } else if (r1.user) {
+    igvConsecutiveFails = 0;
   }
   const merged: IgvUser = {};
   for (const res of results) {
@@ -530,6 +518,47 @@ async function fetchSnap(h: string, signal: AbortSignal) {
       meta: { source: "og_fallback" },
     };
   }
+  // ترقية v4 (2026): استخراج اسم منشئ المحتوى وفيديوهات Spotlight وصور المعاينة من صفحات سناب شات الحديثة حتى عند غياب __NEXT_DATA__
+  if (r.status === 200) {
+    const exploreRaw = r.text.match(/\/explore\/([^/"'?#]+)\/spotlight/i)?.[1];
+    let creatorName = "";
+    if (exploreRaw) {
+      try {
+        creatorName = decodeURIComponent(exploreRaw).replace(/\+/g, " ").trim();
+      } catch {
+        creatorName = exploreRaw;
+      }
+    }
+    const spotIds = [...new Set([...r.text.matchAll(new RegExp(`/@${h.replace(/[.*+?^${}()|[\\]\\\\]/g, "\\\\$&")}/spotlight/([A-Za-z0-9_-]{8,})`, "gi"))].map((x) => x[1]))];
+    const thumbs = [...new Set([...r.text.matchAll(/https:\/\/cf-st\.sc-cdn\.net\/d\/[A-Za-z0-9._-]+/g)].map((x) => x[0]))];
+    if (creatorName || spotIds.length) {
+      const synthSpot = spotIds.slice(0, 12).map((id, idx) => ({
+        videoMetadata: {
+          contentUrl: `https://www.snapchat.com/@${h}/spotlight/${id}`,
+          thumbnailUrl: thumbs[idx] ?? undefined,
+          description: creatorName ? `Spotlight بواسطة ${creatorName} (@${h})` : `Spotlight (@${h})`,
+        },
+      }));
+      return {
+        status: 200,
+        pp: {
+          spotlightHighlights: spotIds.map((id) => ({ storyId: { value: id } })),
+          spotlightStoryMetadata: synthSpot,
+        },
+        pub: {
+          username: h,
+          title: creatorName || undefined,
+          profilePictureUrl: thumbs[0] ?? undefined,
+          hasSpotlightHighlights: spotIds.length > 0,
+        } as unknown as SnapPublic,
+        info: {
+          username: h,
+          displayName: creatorName || undefined,
+        } as unknown as SnapUserInfo,
+        meta: { source: "html_spotlight_v4", spotlight: spotIds.length, thumbnails: thumbs.length },
+      };
+    }
+  }
   return { status: r.status, pub: null, info: null, meta: null };
 }
 
@@ -627,6 +656,7 @@ const snapchatOsint: ModuleDef = {
   name: "Snapchat OSINT (الملف العام: تاريخ الإنشاء، آخر تحديث، المعرّفات الداخلية)",
   category: "social",
   accepts: ["account", "username"],
+  acceptsValue: (v, t) => t === "username" || classifyUrl(v)?.platform === "snapchat",
   description:
     "يقرأ بيانات صفحة سناب شات العامة (__NEXT_DATA__): الاسم الظاهر، السيرة، الموقع، عدد المشتركين، تاريخ إنشاء الحساب وآخر تحديث، معرّف المستخدم الداخلي ومعرّف الملف التجاري، الصورة/البتموجي والـSnapcode. للمعرّف (username) يتحقق من وجود حساب سناب بنفس الاسم.",
   async run(ctx: ModuleCtx) {

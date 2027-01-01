@@ -383,23 +383,18 @@ function baseConfFor(u: string, focus: string) {
 
 const externalTools: ModuleDef = {
   id: "external_tools",
-  name: "جسر الأدوات المحلية (Maigret · Sherlock · socialscan · Holehe · dnstwist · waymore · yt-dlp · ExifTool · …)",
+  name: "جسر الأدوات المحلية (NEXUS_TOOLS_PATH)",
   category: "engines",
   accepts: ["username", "email", "phone", "domain", "youtube_channel", "image"],
+  acceptsValue: (_, t) => Boolean(process.env.NEXUS_TOOLS_PATH?.trim() && EXTERNAL_TOOLS.some((x) => x.accepts.includes(t) && detectTools()[x.bin])),
   description:
-    "يكشف آلياً أدوات الكتالوج المثبّتة محلياً (pip/go/apt) ويشغّلها على الكيان بحسب نوعه بمخرجات JSON، ويحوّل نتائجها إلى مرشّحات مع احترام مستوى التركيز. الأدوات غير المثبّتة تُعرض بصدق مع أمر التثبيت.",
+    "يكشف أدوات النظام الخارجية المضافة صراحة عبر NEXUS_TOOLS_PATH فقط؛ بينما تعمل حزم الاستخبارات القابلة للتنزيل (dl_*) كوحدات مستقلة مباشرة وسريعة.",
   async run(ctx) {
     if (!ctx.opts.useLocalEngines) return ok({ skipped: "المحركات المحلية معطّلة في إعدادات التحقيق", unavailable: true, outcome: "unavailable" });
     const t = ctx.entity.type;
     const v = ctx.entity.value.replace(/^@/, "");
-    const applicable0 = EXTERNAL_TOOLS.filter((x) => x.accepts.includes(t));
-    // استئناف حقيقي: على serverless قد تكون الأدوات مسجّلة لكن /tmp هذه النسخة فارغ — نعيد بناء ما نحتاجه الآن
-    let bins = detectTools();
-    if (!applicable0.some((x) => bins[x.bin])) {
-      const r = await ensureToolsReady((m) => void ctx.log?.("info", m), applicable0.map((x) => x.bin)).catch(() => ({ ready: [], failed: [] }));
-      if (r.ready.length) bins = detectTools(true);
-    }
-    const applicable = applicable0;
+    const applicable = EXTERNAL_TOOLS.filter((x) => x.accepts.includes(t));
+    const bins = detectTools();
     const installed = applicable.filter((x) => bins[x.bin]);
     if (!installed.length) {
       return ok({ skipped: `لا أدوات مثبّتة لنوع ${t}`, unavailable: true, outcome: "unavailable", missing: applicable.map((x) => ({ tool: x.name, install: x.install })) });
@@ -417,7 +412,7 @@ const externalTools: ModuleDef = {
     } catch {
       /* noop */
     }
-    await ensureSpace((s) => ctx.log?.("info", s), 50);
+    await ensureSpace(50);
     const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "nexus-ext-"));
     // أدوات الجسر (Python/Go) بطيئة البدء على serverless — نمنحها سالب 8ث لحفظ هامش الإنهاء
     const budget = Math.max(20, Math.min(150, ctx.opts.moduleTimeoutSec - 8));

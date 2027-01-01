@@ -6,6 +6,7 @@ import { eq } from "drizzle-orm";
 import { db } from "@/db";
 import { settings } from "@/db/schema";
 import { RT_BIN, RT_VENV } from "./runtime-tools";
+import { DOWNLOADABLE_PACKS, getPacksStateSync } from "./downloadable-packs";
 
 /* =============================== كشف أدوات CLI =============================== */
 
@@ -68,9 +69,16 @@ export function resolveBin(bin: string): string | null {
 }
 
 export function detectTools(force = false): Record<string, string | null> {
-  if (!force && toolCache && Date.now() - toolCache.at < 60_000) return toolCache.v;
+  if (!force && toolCache && Date.now() - toolCache.at < 5_000) return toolCache.v;
   const v: Record<string, string | null> = {};
+  const packSt = getPacksStateSync();
   for (const t of EXTERNAL_TOOLS) v[t.bin] = resolveBin(t.bin);
+  for (const p of DOWNLOADABLE_PACKS) {
+    if (packSt[p.id]?.installed && packSt[p.id]?.enabled !== false) {
+      v[p.bin] = `pack://${p.id}`;
+      v[p.id] = `pack://${p.id}`;
+    }
+  }
   toolCache = { at: Date.now(), v };
   return v;
 }

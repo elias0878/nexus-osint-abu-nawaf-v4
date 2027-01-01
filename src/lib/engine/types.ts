@@ -65,6 +65,7 @@ export interface AnchorProfile {
 }
 
 export interface ModuleCtx {
+  investigationId?: number;
   entity: CtxEntity;
   opts: InvOptions & { scope: Scope };
   keys: Record<string, string>;

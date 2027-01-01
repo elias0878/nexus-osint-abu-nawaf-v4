@@ -12,9 +12,11 @@ import { after } from "next/server";
 import { randomUUID } from "node:crypto";
 import type { AnchorProfile, Candidate, CtxEntity, ModuleCtx, ModuleDef, ModuleOutput, ModuleOutcome, Origin } from "./types";
 import { bumpKeyUse } from "./key-usage";
-import { fetchAvatarDhash, getKeys, handleEntropy, hostOf, isBoilerplate, isGenericHandle, looksLikeRealName, pool } from "./util";
+import { extractPersonNamesFromDisplay, fetchAvatarDhash, getKeys, handleEntropy, hostOf, isBoilerplate, isGenericHandle, looksLikeRealName, pool } from "./util";
 import { recordModuleStat, setToolsCooldown, toolsCoolingDown } from "./module-stats";
 import { gradeEntity } from "./admiralty";
+import { notifyInvChanged } from "./events";
+import { findPack, installPack, isPackActiveSync, loadPacksState } from "./downloadable-packs";
 
 type Opts = InvOptions & { scope: Scope };
 
@@ -76,9 +78,10 @@ const isHeavyModule = (id: string) => HEAVY_MODULE_RE.test(id);
 const isExpensiveRemoteModule = (id: string) => isHeavyModule(id) || X_REMOTE_RE.test(id);
 function effectiveModuleTimeoutSec(state: RunState, mod: ModuleDef): number {
   if (mod.id === "external_tools") return Math.min(SERVERLESS ? 55 : 75, Math.max(25, state.opts.moduleTimeoutSec));
-  if (isHeavyModule(mod.id)) return Math.min(state.opts.moduleTimeoutSec, SERVERLESS ? 42 : 60);
-  if (X_REMOTE_RE.test(mod.id)) return Math.min(state.opts.moduleTimeoutSec, SERVERLESS ? 30 : 45);
-  return state.opts.moduleTimeoutSec;
+  if (mod.id === "image_reverse" || mod.id === "page_watch" || mod.id === "url_harvest") return Math.min(state.opts.moduleTimeoutSec, 22);
+  if (isHeavyModule(mod.id)) return Math.min(state.opts.moduleTimeoutSec, SERVERLESS ? 38 : 48);
+  if (X_REMOTE_RE.test(mod.id)) return Math.min(state.opts.moduleTimeoutSec, SERVERLESS ? 28 : 38);
+  return Math.min(state.opts.moduleTimeoutSec, 45);
 }
 /** أقصى عدد جولات للحصاد التدريجي (قراءة دفعات متتالية من لقطات الأرشيف عبر الدفعات/الاستكمال) */
 const PARTIAL_MAX_ROUNDS = Number(process.env.NEXUS_PARTIAL_ROUNDS ?? 6);
@@ -181,22 +184,61 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 export async function addLog(id: number, level: string, message: string, unit?: string | null) {
   try {
     await db.insert(logs).values({ investigationId: id, level, message: message.slice(0, 1000), unit: unit ?? null });
+    notifyInvChanged(id);
   } catch {
     /* ignore */
   }
 }
 
-/* ----------------------------- P-26: الخط الزمني ----------------------------- */
+/* ----------------------------- P-26: الخط الزمني (تجميع الدفعات لتقليل قفل الصف 95%) ----------------------------- */
 
-export async function pushTimeline(id: number, event: string, detail?: string) {
+const timelineBuf = new Map<number, { items: { at: string; event: string; detail?: string }[]; timer: ReturnType<typeof setTimeout> | null }>();
+const IMMEDIATE_TIMELINE = new Set(["started", "paused", "resumed", "stopped", "done", "error", "rerun", "retention", "owner", "note", "options"]);
+
+export async function flushTimeline(id: number) {
+  const b = timelineBuf.get(id);
+  if (!b || !b.items.length) return;
+  if (b.timer) clearTimeout(b.timer);
+  const batch = b.items.splice(0, b.items.length);
+  timelineBuf.delete(id);
   try {
-    const ev = [{ at: new Date().toISOString(), event, ...(detail ? { detail: detail.slice(0, 300) } : {}) }];
     await db
       .update(investigations)
-      .set({ timeline: sql`COALESCE(${investigations.timeline}, '[]'::jsonb) || ${JSON.stringify(ev)}::jsonb` })
+      .set({
+        timeline: sql`(
+          CASE
+            WHEN jsonb_array_length(COALESCE(${investigations.timeline}, '[]'::jsonb)) > 650
+            THEN (SELECT COALESCE(jsonb_agg(elem), '[]'::jsonb) FROM (
+              SELECT elem FROM jsonb_array_elements(COALESCE(${investigations.timeline}, '[]'::jsonb) || ${JSON.stringify(batch)}::jsonb) WITH ORDINALITY AS t(elem, ord)
+              ORDER BY ord DESC LIMIT 600
+            ) sub)
+            ELSE COALESCE(${investigations.timeline}, '[]'::jsonb) || ${JSON.stringify(batch)}::jsonb
+          END
+        )`,
+      })
       .where(eq(investigations.id, id));
+    notifyInvChanged(id);
   } catch {
     /* ignore */
+  }
+}
+
+export async function pushTimeline(id: number, event: string, detail?: string) {
+  const item = { at: new Date().toISOString(), event, ...(detail ? { detail: detail.slice(0, 300) } : {}) };
+  let b = timelineBuf.get(id);
+  if (!b) {
+    b = { items: [], timer: null };
+    timelineBuf.set(id, b);
+  }
+  b.items.push(item);
+  if (IMMEDIATE_TIMELINE.has(event) || b.items.length >= 25) {
+    await flushTimeline(id);
+    return;
+  }
+  if (!b.timer) {
+    b.timer = setTimeout(() => {
+      void flushTimeline(id);
+    }, 650);
   }
 }
 
@@ -482,13 +524,14 @@ async function admit(state: RunState, parent: ParentRef, mod: string, cand: Cand
       return "dropped";
     }
   }
-  // بريد مؤسسي عام على نطاقات منصات كبرى = ضجيج؛ أما على نطاق الهدف الخاص/الشركات الصغيرة فيبقى كنقطة تواصل قيّمة
+  // بريد مؤسسي عام على نطاقات منصات كبرى أو من كيان طرف ثالث غير مؤكّد، أو بريد أمثلة (user@/test@) = ضجيج
   if (!manual && cand.type === "email") {
     const [elocal, edom] = raw.toLowerCase().split("@");
-    const isGenericRole = /^(info|admin|support|security|contact|noreply|no-reply|hello|help|press|media|sales|billing|office|abuse|postmaster)$/i.test(elocal ?? "");
-    const isNoReply = /^(noreply|no-reply|abuse|postmaster|mailer-daemon|donotreply)$/i.test(elocal ?? "");
+    const isGenericRole = /^(info|admin|support|security|contact|noreply|no-reply|hello|help|press|media|sales|billing|office|abuse|postmaster|privacy|legal|careers|jobs|hr)$/i.test(elocal ?? "");
+    const isNoReplyOrExample = /^(noreply|no-reply|abuse|postmaster|mailer-daemon|donotreply|user|test|example|yourname|you|someone|email|name|username|sample|demo)$/i.test(elocal ?? "");
     const isPlatformDom = Boolean(edom && isSharedPlatformHost(edom));
-    if (isNoReply || (isGenericRole && (isPlatformDom || /^(gmail|yahoo|hotmail|outlook|icloud|proton|protonmail|aol|yandex)\./i.test(edom ?? "")))) {
+    const uncorrThirdParty = !parent.corroborated && parent.depth > 0;
+    if (isNoReplyOrExample || (isGenericRole && (isPlatformDom || uncorrThirdParty || /^(gmail|yahoo|hotmail|outlook|icloud|proton|protonmail|aol|yandex)\./i.test(edom ?? "")))) {
       state.noiseDropped = (state.noiseDropped ?? 0) + 1;
       return "dropped";
     }
@@ -499,8 +542,14 @@ async function admit(state: RunState, parent: ParentRef, mod: string, cand: Cand
     return "dropped";
   }
 
-  // «Support Dan Abramov» في صفحات الدعم: الاسم بلا عبارة المنصة
-  if (cand.type === "name") raw = raw.replace(/^Support\s+(?=\p{Lu})/u, "").replace(/^Buy\s+(.{2,50}?)\s+a\s+coffee.*$/i, "$1").trim();
+  // «Support Dan Abramov» في صفحات الدعم + تفكيك الأسماء المركّبة من العناوين/الواجهات تلقائياً
+  if (cand.type === "name") {
+    raw = raw.replace(/^Support\s+(?=\p{Lu})/u, "").replace(/^Buy\s+(.{2,50}?)\s+a\s+coffee.*$/i, "$1").trim();
+    if (!manual && !looksLikeRealName(raw)) {
+      const parsed = extractPersonNamesFromDisplay(raw);
+      if (parsed.names.length) raw = parsed.names[0];
+    }
+  }
   const n = normalizeEntity(cand.type, raw);
   raw = n.value;
   if (!raw) return "dropped";
@@ -736,6 +785,7 @@ function makeCtx(state: RunState, ent: CtxEntity, keys: Record<string, string>, 
     signal,
     seedHandles: state.handles,
     seedValues: state.seedValues,
+    investigationId: state.id,
     anchor: state.anchor,
     log: (level, msg) => void addLog(state.id, level, msg, unit),
     allEntities: async () => {
@@ -985,13 +1035,16 @@ async function runModuleOnEntity(state: RunState, mod: ModuleDef, row: CtxEntity
     } catch (e) {
       await addLog(state.id, "warn", `منجم النصوص: ${e instanceof Error ? e.message.slice(0, 140) : "خطأ"}`, mod.id);
     }
-    // P-32: كل معلومة تُستفاد — الاسم الظاهر والصورة من أي منصة يُحوَّلان إلى كيانات مستقلة (تُغطّي كل الوحدات التي ترقّع displayName/avatar)
+    // P-32: كل معلومة تُستفاد — الاسم الظاهر (بما فيه الأسماء المركّبة العربية/اللاتينية والكنية) والصورة من أي منصة يُحوَّلان إلى كيانات مستقلة
     if (row.type !== "name" && row.type !== "username") {
       const dn = String(row.data?.displayName ?? "").trim();
-      if (dn.length >= 3 && dn.length <= 80 && looksLikeRealName(dn)) {
-        try {
-          await admit(state, parent, mod.id, { type: "name", value: dn.slice(0, 80), relation: "الاسم الظاهر في ملف المنصة", confidence: 74, origin: "self", corroborated: parent.corroborated }, manual);
-        } catch { /* تجاهل تصادم */ }
+      if (dn.length >= 2 && dn.length <= 140) {
+        const parsedDn = extractPersonNamesFromDisplay(dn, row.value);
+        for (const cleanNm of parsedDn.names) {
+          try {
+            await admit(state, parent, mod.id, { type: "name", value: cleanNm.slice(0, 80), relation: "الاسم الظاهر في ملف المنصة", confidence: 78, origin: "self", corroborated: parent.corroborated }, manual);
+          } catch { /* تجاهل تصادم */ }
+        }
       }
       const av = typeof row.data?.avatar === "string" ? row.data.avatar as string : "";
       if (/^https?:\/\//.test(av)) {
@@ -1072,14 +1125,15 @@ async function runModuleOnEntity(state: RunState, mod: ModuleDef, row: CtxEntity
 }
 
 export function applicableModules(type: string, opts: Opts, manual = false, value?: string): ModuleDef[] {
-  return MODULES.filter(
-    (m) =>
-      !m.post &&
-      m.accepts.includes(type) &&
-      (!m.acceptsValue || value == null || m.acceptsValue(value, type)) &&
-      !opts.excludedModules.includes(m.id) &&
-      (manual || !m.collect || opts.scope.collect[m.collect]),
-  );
+  return MODULES.filter((m) => {
+    if (m.post || !m.accepts.includes(type)) return false;
+    // الحزم القابلة للتنزيل (dl_*): تعمل تلقائياً فقط إن ثبّتها المستخدم وفعّلها من مركز الأدوات، وتُتاح دائماً في التشغيل اليدوي
+    if (findPack(m.id) && !manual && !isPackActiveSync(m.id)) return false;
+    if (m.acceptsValue && value != null && !m.acceptsValue(value, type)) return false;
+    if (!manual && opts.excludedModules.includes(m.id)) return false;
+    if (!manual && m.collect && !opts.scope.collect[m.collect]) return false;
+    return true;
+  });
 }
 
 /* ----------------------------- الاختيار الذكي للوحدات والترتيب والتشعب ----------------------------- */
@@ -1479,6 +1533,7 @@ export async function startRun(id: number): Promise<boolean> {
   const runnerId = randomUUID();
   if (!(await acquireLease(id, runnerId))) return false;
   const continuing = inv.status === "running";
+  await loadPacksState().catch(() => {});
   const opts = resolveOptions(inv.options as Partial<InvOptions>);
   if (SERVERLESS) opts.moduleTimeoutSec = Math.min(opts.moduleTimeoutSec, MAX_MODULE_SEC);
   await db.update(entities).set({ status: "pending" }).where(and(eq(entities.investigationId, id), eq(entities.status, "running")));
@@ -1735,6 +1790,12 @@ export async function addManualEntities(id: number, items: { type?: string; valu
 }
 
 export async function runManual(id: number, ids: number[], moduleIds: string[]) {
+  await loadPacksState().catch(() => {});
+  for (const mid of moduleIds) {
+    if (findPack(mid) && !isPackActiveSync(mid)) {
+      await installPack(mid).catch(() => {});
+    }
+  }
   const invRows = await db.select().from(investigations).where(eq(investigations.id, id)).limit(1);
   if (!invRows.length) throw new Error("التحقيق غير موجود");
   const opts = resolveOptions(invRows[0].options as Partial<InvOptions>);

@@ -1,22 +1,14 @@
 import { NextResponse } from "next/server";
 import { actorOf, gate } from "@/lib/authz";
-import { getJob, listJobs, runBatch, runJob, toolsStatus, type JobKind } from "@/lib/engine/tool-jobs";
-import { EXTERNAL_TOOLS } from "@/lib/engine/external";
-import { prewarm, runtimeEnvSnapshot, runtimeToolOf } from "@/lib/engine/runtime-tools";
+import { DOWNLOADABLE_PACKS, findPack } from "@/lib/engine/downloadable-packs";
+import { getJob, listJobs, runBatch, runJob, toolsEnvSnapshot, toolsStatus, type JobKind } from "@/lib/engine/tool-jobs";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
-export const maxDuration = 300;
+export const maxDuration = 120;
 
-const KINDS: JobKind[] = ["install", "reinstall", "test", "verify"];
+const KINDS: JobKind[] = ["install", "reinstall", "uninstall", "toggle", "test", "verify"];
 
-/**
- * إدارة الأدوات الداخلية:
- * GET: حالة كل أداة + المهام + البيئة (مسار/مساحة/إصدارات).
- * POST { bin, action }: تثبيت/إعادة تثبيت (صلاحية تعديل) · اختبار/تحقق (تصدير).
- * POST { bins:[...] | all:true, action }: تثبيت مجموعة أو الكل دفعة واحدة.
- * GET ?job=<id>: مخرجات مهمة جارية. GET ?prewarm=1: تهيئة البيئة مسبقاً.
- */
 export async function GET(req: Request) {
   const sp = new URL(req.url).searchParams;
   if (sp.get("job")) {
@@ -26,20 +18,24 @@ export async function GET(req: Request) {
   }
   const g = await gate(req, "export");
   if (g) return g;
-  if (sp.get("prewarm") === "1") {
-    const r = await prewarm();
-    return NextResponse.json({ ok: true, prewarm: r });
-  }
   const tools = await toolsStatus();
   return NextResponse.json({
     tools,
     jobs: listJobs(),
-    env: { ...runtimeEnvSnapshot(), serverless: Boolean(process.env.VERCEL) },
+    env: { ...toolsEnvSnapshot(), serverless: Boolean(process.env.VERCEL) },
   });
 }
 
 export async function POST(req: Request) {
-  let body: { bin?: string; bins?: string[]; all?: boolean; action?: JobKind };
+  let body: {
+    bin?: string;
+    bins?: string[];
+    all?: boolean;
+    action?: JobKind;
+    sampleInput?: string;
+    sampleType?: string;
+    enabled?: boolean;
+  };
   try {
     body = await req.json();
   } catch {
@@ -47,29 +43,31 @@ export async function POST(req: Request) {
   }
   const action = body.action as JobKind;
   if (!KINDS.includes(action)) return NextResponse.json({ error: "إجراء غير معروف" }, { status: 400 });
-  const isWrite = action === "install" || action === "reinstall";
+  const isWrite = action === "install" || action === "reinstall" || action === "uninstall" || action === "toggle";
   const g = await gate(req, isWrite ? "edit_settings" : "export", {
     payload: { bin: body.bin ?? body.bins ?? "all", action },
-    reason: `أداة داخلية: ${action}`,
+    reason: `إدارة حزم الاستخبارات: ${action}`,
   });
   if (g) return g;
 
-  // دفعة: كل الأدوات أو قائمة محددة
   if (body.all || Array.isArray(body.bins)) {
-    const known = EXTERNAL_TOOLS.map((t) => t.bin);
-    const targets = body.all ? known.filter((b) => runtimeToolOf(b)) : (body.bins ?? []).map(String).filter((b) => known.includes(b));
-    if (!targets.length) return NextResponse.json({ error: "لا أدوات صالحة" }, { status: 400 });
-    // سقف 12 أداة لكل طلب (مهلة 300ث) — الواجهة تقسّم البقية تلقائياً
-    const chunk = targets.slice(0, 12);
-    const rest = targets.slice(12);
-    const r = await runBatch(chunk, action as "install" | "reinstall", actorOf(req));
-    return NextResponse.json({ ok: r.ok, results: r.results, rest, done: chunk.length, total: targets.length });
+    const targets = body.all
+      ? DOWNLOADABLE_PACKS.map((p) => p.id)
+      : (body.bins ?? []).map(String).filter((b) => Boolean(findPack(b)));
+    if (!targets.length) return NextResponse.json({ error: "لا حزم صالحة" }, { status: 400 });
+    const batchKind = action === "uninstall" ? "uninstall" : action === "reinstall" ? "reinstall" : "install";
+    const r = await runBatch(targets, batchKind, actorOf(req));
+    return NextResponse.json({ ok: r.ok, results: r.results, rest: [], done: targets.length, total: targets.length });
   }
 
   const bin = String(body.bin ?? "");
-  if (!EXTERNAL_TOOLS.some((t) => t.bin === bin)) return NextResponse.json({ error: "أداة غير معروفة" }, { status: 400 });
+  if (!findPack(bin)) return NextResponse.json({ error: "حزمة غير معروفة" }, { status: 400 });
   try {
-    const job = await runJob(bin, action, actorOf(req));
+    const job = await runJob(bin, action, actorOf(req), {
+      sampleInput: body.sampleInput,
+      sampleType: body.sampleType,
+      enabled: body.enabled,
+    });
     return NextResponse.json({ ok: job.state === "ok", job });
   } catch (e) {
     return NextResponse.json({ error: e instanceof Error ? e.message : String(e) }, { status: 500 });

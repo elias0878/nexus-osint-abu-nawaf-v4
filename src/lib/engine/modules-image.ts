@@ -1,10 +1,11 @@
 import type { Candidate, ModuleCtx, ModuleDef } from "./types";
 import { fail, ok } from "./types";
-import { dedupeCandidates, handleFitsName, isSiteBrand, mentionsAnchor } from "./helpers";
+import { dedupeCandidates, handleFitsName, isSiteBrand, mentionsAnchor, urlToCandidate } from "./helpers";
 import { reverseSearchLinks } from "./modules-web";
-import { reverseImageSearch, type VerifiedHit } from "./reverse-image";
+import { reverseImageSearch, yandexReverse, type VerifiedHit } from "./reverse-image";
+import { analyzeFacesFromUrl, evaluateFaceMatch, indexAndMatchFaces } from "./face-engine";
 import { mineItems, type TextItem } from "./text-miner";
-import { hostOf, http, isGenericName, looksLikeRealName, normAr } from "./util";
+import { hostOf, http, isGenericName, looksLikeRealName, normAr, pool } from "./util";
 
 /** صور افتراضية للمنصات (بلا وجه ولا دلالة) — البحث بها يعيد آلاف الحسابات */
 const DEFAULT_IMG = /avatars?\/default|\/preview\/(?:facebook|square)\.jpg|default[_-]?(?:profile|avatar|user|image)|identicon|gravatar\.com\/avatar\/[^?]*\?.*d=(?:404|mp|identicon|retro)|\/(?:blank|placeholder|no[-_]?avatar|anonymous)\b|opengraph\.githubassets|og[-_]?(?:default|image)\.(?:png|jpe?g)|abs\.twimg\.com|static\.xx\.fbcdn|favicon|bitmoji|sdk\.bitmoji/i;
@@ -187,4 +188,177 @@ const imageReverse: ModuleDef = {
   },
 };
 
-export const IMAGE_MODULES: ModuleDef[] = [imageReverse];
+const faceIntel: ModuleDef = {
+  id: "face_intel",
+  name: "الذكاء البيومتري للوجوه (128D Neural Face Match + البحث العكسي بالوجه المقصوص)",
+  category: "image",
+  accepts: ["image"],
+  description:
+    "يكشف الوجوه البشرية عصبياً (SSD-MobileNetV1 + 68 معلماً)، يقتطع الوجه بدقة، يستخرج البصمة البيومترية 128D وتقدير العمر والجنس، يطابق الوجه عبر جميع الصور والمنصات (حتى باختلاف الزاوية والخلفية)، ويجري بحثاً عكسياً بالوجه المقصوص.",
+  async run(ctx) {
+    const url = ctx.entity.value;
+    if (!/^https?:\/\//i.test(url)) return fail("عنوان صورة غير صالح");
+    if (DEFAULT_IMG.test(url)) {
+      return ok({ url, skipped: "صورة افتراضية/رمزية بلا وجه بشري" }, [], { engine: "neural-face-128d" });
+    }
+
+    const analyzed = await analyzeFacesFromUrl(url, ctx.signal, { maxFaces: 4, makeCrops: true }).catch(() => null);
+    if (!analyzed) {
+      return ok({ url, empty: true, empty_reason: "تعذّر تنزيل الصورة أو قراءتها للتحليل البيومتري" }, [], { engine: "neural-face-128d" });
+    }
+    if (!analyzed.faces.length) {
+      return ok(
+        {
+          url,
+          faces_detected: 0,
+          empty: true,
+          empty_reason: "لا وجه بشري واضح في الصورة (قد تكون شعاراً أو تصميماً أو صورة رمزية)",
+          duration_ms: analyzed.durationMs,
+        },
+        [],
+        { engine: "neural-face-128d", entityPatch: { faces_detected: 0 } },
+      );
+    }
+
+    // 1) فهرسة ومطابقة البصمة البيومترية 128D عبر صور التحقيق وقاعدة البيانات
+    const dbMatches = await indexAndMatchFaces({
+      investigationId: ctx.investigationId,
+      entityId: ctx.entity.id,
+      imageUrl: url,
+      faces: analyzed.faces,
+      crossInvestigation: true,
+    });
+
+    const primary = analyzed.faces[0];
+    const cands: Candidate[] = [];
+    const insights: string[] = [
+      `تم رصد ${analyzed.faces.length} وجه بشري بدقة ${Math.round(primary.score * 100)}%${primary.age ? ` · العمر التقديري ~${primary.age} سنة` : ""}${primary.gender ? ` (${primary.gender === "male" ? "ذكر" : "أنثى"})` : ""}.`,
+    ];
+
+    for (const m of dbMatches) {
+      insights.push(`${m.verdictAr} (${m.similarityPct}% · المسافة ${m.distance}) مع صورة مرتبطة بـ ${m.entityValue ?? m.imageUrl}`);
+      if (m.entityType && m.entityValue && (m.tier === "exact" || m.tier === "strong")) {
+        cands.push({
+          type: m.entityType,
+          value: m.entityValue,
+          label: m.entityLabel ?? "مطابقة وجه 128D",
+          relation: `تطابق وجه بيومتري (${m.similarityPct}% · المسافة ${m.distance})`,
+          confidence: m.confidence,
+          origin: "media",
+          corroborated: m.tier === "exact" && (ctx.entity.depth <= 1 || Boolean(ctx.entity.data?.corroborated)),
+          data: {
+            face_verified: true,
+            face_distance: m.distance,
+            face_similarity: m.similarityPct,
+            matched_image: m.imageUrl,
+          },
+        });
+      }
+    }
+
+    // 2) بحث عكسي موجَّه بالوجه المقصوص فقط (يعزل الوجه عن الخلفية!) + تحقق بيومتري 128D من نتائج الويب
+    const webFaceMatches: Array<{
+      title: string;
+      url: string;
+      domain: string;
+      image: string;
+      distance: number | null;
+      similarityPct: number | null;
+      tier: string;
+      verdictAr: string;
+    }> = [];
+
+    if (primary.cropJpeg && !ctx.signal.aborted) {
+      const yx = await yandexReverse({ bytes: new Uint8Array(primary.cropJpeg), signal: ctx.signal }).catch(() => null);
+      const rawHits = yx?.raw?.hits ?? [];
+      if (rawHits.length) {
+        await pool(rawHits.slice(0, 8), 4, async (h) => {
+          const imgUrl = h.image || h.thumb;
+          if (!imgUrl || ctx.signal.aborted) return;
+          const candFace = await analyzeFacesFromUrl(imgUrl, ctx.signal, { maxFaces: 3, makeCrops: false }).catch(() => null);
+          if (!candFace?.faces.length) {
+            webFaceMatches.push({
+              title: h.title,
+              url: h.url,
+              domain: h.domain,
+              image: imgUrl,
+              distance: null,
+              similarityPct: null,
+              tier: "visual_lead",
+              verdictAr: "نتيجة بحث عكسي بالوجه المقصوص (تحتاج مراجعة)",
+            });
+            return;
+          }
+          let bestEv = evaluateFaceMatch(primary.descriptor, candFace.faces[0].descriptor);
+          for (const cf of candFace.faces.slice(1)) {
+            const ev = evaluateFaceMatch(primary.descriptor, cf.descriptor);
+            if (ev.distance < bestEv.distance) bestEv = ev;
+          }
+          if (bestEv.matched) {
+            webFaceMatches.push({
+              title: h.title,
+              url: h.url,
+              domain: h.domain,
+              image: imgUrl,
+              distance: bestEv.distance,
+              similarityPct: bestEv.similarityPct,
+              tier: bestEv.tier,
+              verdictAr: bestEv.verdictAr,
+            });
+            const uCand = urlToCandidate(h.url, bestEv.confidence, "media", `${bestEv.verdictAr} (${bestEv.similarityPct}%)`, {
+              face_verified: true,
+              face_distance: bestEv.distance,
+              face_similarity: bestEv.similarityPct,
+              matched_image: imgUrl,
+            });
+            if (uCand) {
+              cands.push({
+                ...uCand,
+                corroborated: bestEv.tier === "exact" && ctx.entity.depth <= 1,
+              });
+            }
+          }
+        });
+      }
+    }
+
+    webFaceMatches.sort((a, b) => (a.distance ?? 99) - (b.distance ?? 99));
+    const verifiedWeb = webFaceMatches.filter((w) => w.distance != null && w.distance <= 0.57);
+    if (verifiedWeb.length) {
+      insights.push(`عُثر على ${verifiedWeb.length} صفحة ويب تحتوي على نفس الوجه بتأكيد بيومتري عصبي 128D.`);
+    }
+
+    return ok(
+      {
+        url,
+        faces_detected: analyzed.faces.length,
+        duration_ms: analyzed.durationMs,
+        faces: analyzed.faces.map((f) => ({
+          index: f.faceIndex,
+          score: f.score,
+          box: f.box,
+          age_estimate: f.age,
+          gender_estimate: f.gender,
+          gender_confidence: f.genderProbability,
+          crop_preview: f.cropDataUrl ?? null,
+        })),
+        biometric_db_matches: dbMatches,
+        cropped_face_web_matches: webFaceMatches.slice(0, 15),
+        insights,
+      },
+      dedupeCandidates(cands).slice(0, 25),
+      {
+        engine: "neural-face-128d+cbir",
+        entityPatch: {
+          faces_detected: analyzed.faces.length,
+          face_age: primary.age ?? undefined,
+          face_gender: primary.gender ?? undefined,
+          face_crop: primary.cropDataUrl ?? undefined,
+          face_matches: dbMatches.length + verifiedWeb.length,
+        },
+      },
+    );
+  },
+};
+
+export const IMAGE_MODULES: ModuleDef[] = [imageReverse, faceIntel];

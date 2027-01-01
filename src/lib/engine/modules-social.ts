@@ -18,6 +18,7 @@ import { fail, ok, type AnchorProfile, type Candidate, type ModuleCtx, type Modu
 import {
   cleanProfileTitle,
   extractEmails,
+  extractPersonNamesFromDisplay,
   fetchAvatarDhash,
   getJson,
   getKeys,
@@ -33,6 +34,8 @@ import {
   readerFetch,
   safeStr,
 } from "./util";
+import { multiSearch, xRealtimeSearch } from "./search-engines";
+import { mineText } from "./text-miner";
 
 /* ----------------------------- بوابة حماية الهوية من تشابه المعرّفات ----------------------------- */
 
@@ -47,10 +50,10 @@ async function gateHandleCollision(
     sshFingerprints?: string[];
   },
 ): Promise<{ allowIdentityPivot: boolean; corroborated: boolean; patch: Record<string, unknown>; boost: number }> {
-  // P-28: لا ثقة ذاتية تلقائية — كيان مطابق لمعرّف معروف للهدف (البذرة) أو مؤكّد أصلًا فقط، وإلا إثبات الارتباط بالمرساة
+  // P-28: لا ثقة ذاتية تلقائية لتطابق المعرّفات على منصات أخرى (origin === "handle_match") قبل إثبات الارتباط بالمرساة
   const _ev = String(ctx.entity.value ?? "").toLowerCase();
   const _seedHit = [...(ctx.seedHandles ?? [])].some((s) => s && _ev.includes(s.toLowerCase()));
-  const isUnverifiedMatch = !(ctx.entity.depth === 0 || ctx.entity.data?.corroborated === true || _seedHit);
+  const isUnverifiedMatch = !(ctx.entity.depth === 0 || ctx.entity.data?.corroborated === true || (_seedHit && ctx.entity.data?.origin !== "handle_match"));
   const avatarDhash = probe.avatarUrl ? await fetchAvatarDhash(probe.avatarUrl, ctx.signal) : null;
   if (!isUnverifiedMatch) {
     return {
@@ -571,31 +574,44 @@ async function xApiUser(handle: string, signal?: AbortSignal): Promise<FxUser | 
 }
 
 /** حالة الحساب ثلاثية: موجود (user) · غير موجود/موقوف مؤكّد (missing) · تعذّر التحقق مؤقتاً (لا هذا ولا ذاك) */
+const fxPosCache = new Map<string, { at: number; user: FxUser }>();
 export async function fxUserEx(handle: string, signal?: AbortSignal): Promise<{ user: FxUser | null; missing: boolean }> {
-  return cached(`fxux:${handle.toLowerCase()}`, 300_000, async () => {
-    // (0) API X الرسمي إن وُجد مفتاح — قبل المرآت الهشة (fxtwitter أعاد 404 حتى لـ elonmusk في 2026-12-20)
-    const official = await xApiUser(handle, signal).catch(() => null);
-    if (official) return { user: official, missing: false };
-    let fx404 = false;
-    for (let i = 0; i < 2; i++) {
-      const r = await getJson<{ user?: FxUser }>(`https://api.fxtwitter.com/${encodeURIComponent(handle)}`, {
-        timeout: 12000,
-        signal,
-        trusted: true,
-      }).catch(() => null);
-      if (r?.data?.user) return { user: r.data.user, missing: false };
-      if (r && r.status === 404) {
-        fx404 = true;
-        break;
-      }
-      await new Promise((res) => setTimeout(res, 700));
+  const cleanH = handle.trim().replace(/^@/, "");
+  const cKey = cleanH.toLowerCase();
+  const hit = fxPosCache.get(cKey);
+  if (hit && Date.now() - hit.at < 300_000) return { user: hit.user, missing: false };
+
+  // (0) API X الرسمي إن وُجد مفتاح — قبل المرايا العامة
+  const official = await xApiUser(cleanH, signal).catch(() => null);
+  if (official) {
+    fxPosCache.set(cKey, { at: Date.now(), user: official });
+    return { user: official, missing: false };
+  }
+  let fx404 = false;
+  for (let i = 0; i < 3; i++) {
+    const r = await getJson<{ code?: number; user?: FxUser }>(`https://api.fxtwitter.com/${encodeURIComponent(cleanH)}`, {
+      timeout: 12000,
+      signal,
+      trusted: true,
+      noCache: i > 0,
+      cacheTtlMs: i > 0 ? 0 : undefined,
+    }).catch(() => null);
+    if (r?.data?.user) {
+      fxPosCache.set(cKey, { at: Date.now(), user: r.data.user });
+      return { user: r.data.user, missing: false };
     }
-    const syn = await syndicationProfile(handle, signal);
-    if (syn.user) return { user: syn.user, missing: false };
-    // fxtwitter يعيد 404 لحسابات موجودة فعلاً (مُختبر: CaseyNeistat) وsyndication يعيد خطاً زمنياً فارغاً لبعضها —
-    // لذا «missing» هنا تعني «غير متاح علناً عبر الخدمات العامة» لا «غير موجود»؛ لا يُهمَل الكيان بسببها أبداً.
-    return { user: null, missing: fx404 && syn.reachable };
-  });
+    if (r && r.status === 404 && i >= 1) {
+      fx404 = true;
+      break;
+    }
+    await new Promise((res) => setTimeout(res, 500 + i * 350));
+  }
+  const syn = await syndicationProfile(cleanH, signal);
+  if (syn.user) {
+    fxPosCache.set(cKey, { at: Date.now(), user: syn.user });
+    return { user: syn.user, missing: false };
+  }
+  return { user: null, missing: fx404 && syn.reachable };
 }
 
 export async function fxUser(handle: string, signal?: AbortSignal): Promise<FxUser | null> {
@@ -622,26 +638,81 @@ interface FxStatus {
 }
 
 export async function fxStatuses(handle: string, pages: number, signal?: AbortSignal): Promise<FxStatus[]> {
-  return cached(`fxs:${handle.toLowerCase()}:${pages}`, 300_000, async () => {
-    const all: FxStatus[] = [];
-    let cursor = "";
-    for (let i = 0; i < pages; i++) {
-      const url = `https://api.fxtwitter.com/2/profile/${encodeURIComponent(handle)}/statuses${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`;
-      let r = await getJson<{ results?: FxStatus[]; cursor?: { bottom?: string } }>(url, { timeout: 15000, signal, trusted: true }).catch(() => null);
-      if (!r?.data?.results?.length && i === 0) {
-        await new Promise((res) => setTimeout(res, 800));
-        r = await getJson<{ results?: FxStatus[]; cursor?: { bottom?: string } }>(url, { timeout: 15000, signal, trusted: true }).catch(() => null);
+  const cleanH = handle.trim().replace(/^@/, "");
+  return cached(`fxs:${cleanH.toLowerCase()}:${pages}`, 300_000, async () => {
+    const byId = new Map<string, FxStatus>();
+    const addStatus = (s: FxStatus | null | undefined) => {
+      if (s?.id && !byId.has(s.id)) byId.set(s.id, s);
+    };
+
+    // 1) بالتوازي: syndication الرسمي (عبر بصمة TLS) + واجهة fxtwitter للخط الزمني
+    const [synRes, fxFirst] = await Promise.all([
+      syndicationProfile(cleanH, signal).catch(() => ({ user: null, statuses: [] as FxStatus[], reachable: false })),
+      getJson<{ results?: FxStatus[]; cursor?: { bottom?: string } }>(
+        `https://api.fxtwitter.com/2/profile/${encodeURIComponent(cleanH)}/statuses`,
+        { timeout: 10000, signal, trusted: true },
+      ).catch(() => null),
+    ]);
+    for (const s of synRes.statuses) addStatus(s);
+    if (fxFirst?.data?.results?.length) {
+      for (const s of fxFirst.data.results) addStatus(s);
+      let cursor = fxFirst.data.cursor?.bottom ?? "";
+      for (let i = 1; i < pages && cursor; i++) {
+        const r = await getJson<{ results?: FxStatus[]; cursor?: { bottom?: string } }>(
+          `https://api.fxtwitter.com/2/profile/${encodeURIComponent(cleanH)}/statuses?cursor=${encodeURIComponent(cursor)}`,
+          { timeout: 12000, signal, trusted: true },
+        ).catch(() => null);
+        if (!r?.data?.results?.length) break;
+        for (const s of r.data.results) addStatus(s);
+        cursor = r.data.cursor?.bottom ?? "";
       }
-      if (!r?.data?.results?.length) {
-        // بديل: آخر التغريدات من syndication الرسمي (صفحة واحدة)
-        if (i === 0) all.push(...(await syndicationProfile(handle, signal)).statuses);
-        break;
-      }
-      all.push(...r.data.results);
-      cursor = r.data.cursor?.bottom ?? "";
-      if (!cursor) break;
     }
-    return all;
+
+    // 2) عند تقييد الخط الزمني (500/فارغ): استرجاع التغريدات من Yahoo Realtime وفهارس الويب ثم قراءة كل تغريدة عبر api.fxtwitter.com/status
+    if (!byId.size && !signal?.aborted) {
+      const [rt, srch] = await Promise.all([
+        xRealtimeSearch(cleanH, "handle", signal).catch(() => null),
+        multiSearch(`site:x.com/${cleanH}/status OR site:twitter.com/${cleanH}/status`, {
+          pages: 1,
+          keys: {},
+          useLocal: false,
+          signal: signal ?? AbortSignal.timeout(10000),
+          term: cleanH,
+          withMwmbl: false,
+        }).catch(() => ({ hits: [] })),
+      ]);
+      for (const p of rt?.posts ?? []) {
+        const tid = p.url?.match(/status\/(\d{10,22})/)?.[1] ?? p.id;
+        if (tid && p.by?.toLowerCase() === cleanH.toLowerCase()) {
+          addStatus({
+            id: tid,
+            url: p.url || `https://x.com/${cleanH}/status/${tid}`,
+            text: p.text ?? "",
+            created_at: p.at ?? "",
+            likes: p.likes,
+            replies: p.replies,
+            reposts: p.reposts,
+            author: { screen_name: cleanH, name: p.name },
+            media: p.media?.length ? { all: p.media.map((u) => ({ type: "photo", url: u })) } : undefined,
+          });
+        }
+      }
+      const statusIds = new Set<string>();
+      for (const h of srch.hits ?? []) {
+        const m = h.url.match(/(?:x|twitter)\.com\/([^/?#]+)\/status\/(\d{10,22})/i);
+        if (m && m[1].toLowerCase() === cleanH.toLowerCase() && !byId.has(m[2])) statusIds.add(m[2]);
+      }
+      await pool([...statusIds].slice(0, 12), 4, async (tid) => {
+        const st = await getJson<{ tweet?: FxStatus }>(`https://api.fxtwitter.com/${encodeURIComponent(cleanH)}/status/${tid}`, {
+          timeout: 9000,
+          signal,
+          trusted: true,
+        }).catch(() => null);
+        if (st?.data?.tweet) addStatus(st.data.tweet);
+      });
+    }
+
+    return [...byId.values()];
   });
 }
 
@@ -684,12 +755,25 @@ const xProfile: ModuleDef = {
     });
 
     const cands: Candidate[] = [];
+    const parsedDisplay = extractPersonNamesFromDisplay(u.name, h);
+    const parsedBioNames = extractPersonNamesFromDisplay(u.description, h);
+    const bioMined = mineText(u.description ?? "", { kind: "bio", platformType: "x_account" });
     if (gate.allowIdentityPivot) {
-      if (u.name && !isGenericName(u.name, h) && looksLikeRealName(u.name)) {
-        cands.push({ type: "name", value: u.name, relation: "الاسم الظاهر في X", confidence: gate.corroborated ? 88 : 66, origin: "self", corroborated: gate.corroborated });
+      for (const cleanNm of parsedDisplay.names) {
+        cands.push({ type: "name", value: cleanNm, relation: "الاسم الظاهر في X", confidence: gate.corroborated ? 90 : 68, origin: "self", corroborated: gate.corroborated });
+      }
+      for (const kn of parsedBioNames.kunyas) {
+        if (!parsedDisplay.names.some((x) => x.toLowerCase() === kn.toLowerCase())) {
+          cands.push({ type: "name", value: kn, relation: "الكنية/اللقب في سيرة X", confidence: gate.corroborated ? 84 : 64, origin: "self", corroborated: gate.corroborated });
+        }
+      }
+      for (const f of bioMined.findings) {
+        if (f.type === "name" && f.own && looksLikeRealName(f.value)) {
+          cands.push({ type: "name", value: f.value, relation: `الاسم المعلن في سيرة X (${f.how})`, confidence: gate.corroborated ? 86 : 66, origin: "self", corroborated: gate.corroborated });
+        }
       }
       if (u.location && u.location.length >= 2 && u.location.length <= 60) {
-        cands.push({ type: "location", value: u.location, relation: "الموقع المعلن في X", confidence: gate.corroborated ? 82 : 62, origin: "self", corroborated: gate.corroborated });
+        cands.push({ type: "location", value: u.location.trim(), relation: "الموقع المعلن في X", confidence: gate.corroborated ? 84 : 64, origin: "self", corroborated: gate.corroborated });
       }
       if (av) cands.push({ type: "image", value: av, label: `صورة @${u.screen_name}`, relation: "صورة الحساب", confidence: 90, origin: "self", corroborated: gate.corroborated, data: { kind: "avatar", dhash: gate.patch.avatarDhash } });
       if (u.banner_url) cands.push({ type: "image", value: u.banner_url, label: `غلاف @${u.screen_name}`, relation: "غلاف الحساب", confidence: 84, origin: "self", data: { kind: "banner" } });
@@ -697,10 +781,12 @@ const xProfile: ModuleDef = {
         const c = urlToCandidate(u.website.url, gate.corroborated ? 90 : 68, gate.corroborated ? "self" : "link", "الموقع المعلن في X");
         if (c) cands.push(c);
       }
-      cands.push(...textCandidates(u.description ?? "", gate.corroborated ? 84 : 66, "link", "السيرة الذاتية في X"));
+      cands.push(...textCandidates(u.description ?? "", gate.corroborated ? 86 : 68, gate.corroborated ? "self" : "link", "السيرة الذاتية في X"));
       if (ctx.opts.expandMentions) cands.push(...mentionCandidates(u.description ?? "", "x_account", 48, "ذُكر في السيرة").slice(0, ctx.opts.maxMentions));
     }
 
+    const allKunyas = [...new Set([...parsedDisplay.kunyas, ...parsedBioNames.kunyas, ...bioMined.facts.filter((f) => f.kind === "kunya").map((f) => f.value)])];
+    const allRoles = [...new Set([...parsedDisplay.roles, ...bioMined.facts.filter((f) => f.kind === "job").map((f) => f.value)])];
     const joined = isoDate(u.joined);
     return ok(
       {
@@ -708,6 +794,10 @@ const xProfile: ModuleDef = {
         permanent_user_id: u.id,
         handle: u.screen_name,
         name: u.name,
+        extracted_names: parsedDisplay.names,
+        kunyas: allKunyas,
+        roles: allRoles,
+        bio_facts: bioMined.facts,
         bio: u.description,
         location: u.location,
         followers: u.followers,
@@ -725,15 +815,18 @@ const xProfile: ModuleDef = {
         birthday: u.birthday,
         corroborated: gate.corroborated,
       },
-      cands,
+      dedupeCandidates(cands),
       {
         engine: "fxtwitter",
         entityPatch: {
           platform: "x",
           displayName: u.name,
+          extractedNames: parsedDisplay.names,
+          kunyas: allKunyas,
+          roles: allRoles,
           bio: u.description,
           avatar: av,
-          location: u.location,
+          location: u.location?.trim(),
           followers: u.followers,
           following: u.following,
           posts: u.tweets,
@@ -1353,7 +1446,9 @@ async function githubHtmlFallback(ctx: ModuleCtx, h: string): Promise<ModuleOutp
 
     const cands: Candidate[] = [];
     if (gate.allowIdentityPivot) {
-      if (name && looksLikeRealName(name)) cands.push({ type: "name", value: name, relation: "الاسم الظاهر في GitHub", confidence: gate.corroborated ? 90 : 66, origin: "self", corroborated: gate.corroborated });
+      for (const cleanNm of extractPersonNamesFromDisplay(name, h).names) {
+        cands.push({ type: "name", value: cleanNm, relation: "الاسم الظاهر في GitHub", confidence: gate.corroborated ? 90 : 66, origin: "self", corroborated: gate.corroborated });
+      }
       if (location) cands.push({ type: "location", value: location, relation: "الموقع المعلن في GitHub", confidence: gate.corroborated ? 80 : 62, origin: "self", corroborated: gate.corroborated });
       if (avatar) cands.push({ type: "image", value: `${avatar}?v=4`, label: `صورة GitHub @${h}`, relation: "صورة الحساب", confidence: 88, origin: "self", corroborated: gate.corroborated, data: { kind: "avatar", dhash: gate.patch.avatarDhash } });
       for (const e of keyEmails) cands.push({ type: "email", value: e, relation: "بريد داخل مفتاح SSH العام", confidence: 94, origin: "self", corroborated: true });
@@ -1468,8 +1563,8 @@ const github: ModuleDef = {
 
     const cands: Candidate[] = [];
     if (gate.allowIdentityPivot) {
-      if (name && looksLikeRealName(name)) {
-        cands.push({ type: "name", value: name, relation: "الاسم الظاهر في GitHub", confidence: gate.corroborated ? 90 : 66, origin: "self", corroborated: gate.corroborated });
+      for (const cleanNm of extractPersonNamesFromDisplay(name, h).names) {
+        cands.push({ type: "name", value: cleanNm, relation: "الاسم الظاهر في GitHub", confidence: gate.corroborated ? 90 : 66, origin: "self", corroborated: gate.corroborated });
       }
       if (u.location) {
         cands.push({ type: "location", value: safeStr(u.location), relation: "الموقع المعلن في GitHub", confidence: gate.corroborated ? 82 : 62, origin: "self", corroborated: gate.corroborated });
@@ -1784,8 +1879,10 @@ const socialActivity: ModuleDef = {
         // والبريد/الهاتف داخله والحسابات المعلنة (rel=me/JSON-LD) لتصبح كيانات تتفرّع
         const fbCands: Candidate[] = [];
         if (gate.allowIdentityPivot) {
-          if (validName && looksLikeRealName(validName)) {
-            fbCands.push({ type: "name", value: validName.slice(0, 80), relation: "الاسم الظاهر في صفحة الحساب", confidence: gate.corroborated ? 80 : 58, origin: "self", corroborated: gate.corroborated });
+          if (validName) {
+            for (const cleanNm of extractPersonNamesFromDisplay(validName, String(value)).names) {
+              fbCands.push({ type: "name", value: cleanNm.slice(0, 80), relation: "الاسم الظاهر في صفحة الحساب", confidence: gate.corroborated ? 80 : 58, origin: "self", corroborated: gate.corroborated });
+            }
           }
           fbCands.push(...textCandidates(pg.description ?? "", gate.corroborated ? 78 : 60, "link", "وصف صفحة الحساب"));
           for (const e of (pg.emails ?? []).slice(0, 5)) fbCands.push({ type: "email", value: e, relation: "بريد في صفحة الحساب", confidence: gate.corroborated ? 80 : 60, origin: "link" });
@@ -1814,8 +1911,10 @@ const socialActivity: ModuleDef = {
     // ترقية 2026-12-21: المسار الأساسي كان يُرجع صفر مرشّح دائماً — يُتعَدَّن الآن الاسم والوصف
     // (بريد/هاتف/روابط) والصورة ليتفرّع الخريطة من بيانات النشاط الفعلية
     if (gate.allowIdentityPivot) {
-      if (act.name && !isGenericName(act.name, String(value)) && looksLikeRealName(act.name)) {
-        friendCands.push({ type: "name", value: act.name.slice(0, 80), relation: `الاسم الظاهر في ${act.platform}`, confidence: gate.corroborated ? 84 : 60, origin: "self", corroborated: gate.corroborated });
+      if (act.name && !isGenericName(act.name, String(value))) {
+        for (const cleanNm of extractPersonNamesFromDisplay(act.name, String(value)).names) {
+          friendCands.push({ type: "name", value: cleanNm.slice(0, 80), relation: `الاسم الظاهر في ${act.platform}`, confidence: gate.corroborated ? 84 : 60, origin: "self", corroborated: gate.corroborated });
+        }
       }
       if (act.bio && !isBoilerplate(act.bio)) {
         friendCands.push(...textCandidates(act.bio, gate.corroborated ? 80 : 62, "link", `السيرة في ${act.platform}`));
@@ -1960,8 +2059,10 @@ const profileCard: ModuleDef = {
     const cands: Candidate[] = [];
 
     if (gate.allowIdentityPivot) {
-      if (name && looksLikeRealName(name)) {
-        cands.push({ type: "name", value: name.slice(0, 80), relation: "الاسم الظاهر في الحساب", confidence: gate.corroborated ? 82 : 60, origin: "self", corroborated: gate.corroborated });
+      if (name) {
+        for (const cleanNm of extractPersonNamesFromDisplay(name, selfHandle).names) {
+          cands.push({ type: "name", value: cleanNm.slice(0, 80), relation: "الاسم الظاهر في الحساب", confidence: gate.corroborated ? 82 : 60, origin: "self", corroborated: gate.corroborated });
+        }
       }
       if (isProfile) {
         const bioText = `${pg.description}\n${sameAs.join("\n")}\n${verifiedRelMe.join("\n")}`;

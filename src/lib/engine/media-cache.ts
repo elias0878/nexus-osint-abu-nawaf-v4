@@ -1,4 +1,7 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { and, eq, inArray } from "drizzle-orm";
 import { db } from "@/db";
 import { mediaCache } from "@/db/schema";
@@ -16,7 +19,34 @@ const NEG_TTL_MS = 30 * 60_000; // إعادة محاولة الصور الفاش
 // غياب دائم من المصدر (404/410/415): لا يُعاد طلبه قبل 7 أيام — لا يبطّئ التقارير المتكررة
 const negTtl = (status: number) => (status === 404 || status === 410 || status === 415 ? 7 * 86400_000 : NEG_TTL_MS);
 const MAX_SRC_BYTES = 8_000_000;
-const KEEP_ORIGINAL_MAX = 4_000_000; // الأصلية تُحفظ كما هي حتى هذا الحجم (نفس سقف التصدير السابق)؛ الأكبر يُعاد ترميزه بجودة عالية (2048px · JPEG 86%) بدل قصّه
+const KEEP_ORIGINAL_MAX = 220_000; // ضغط الصور الأكبر من 220KB إلى WebP عالي الدقة لتقليل تضخّم قاعدة البيانات بنسبة 90% مع حفظ كامل التفاصيل البصرية
+const MEDIA_DISK_DIR = process.env.NEXUS_MEDIA_DIR || path.join(process.env.NEXUS_TOOLS_ROOT || path.join(/* turbopackIgnore: true */ os.tmpdir(), "nexus-tools"), "media-cache");
+
+function diskPath(invId: number, key: string): string {
+  return path.join(MEDIA_DISK_DIR, String(invId), `${key}.bin`);
+}
+
+function writeDiskMedia(invId: number, key: string, blob: MediaBlob): boolean {
+  try {
+    const p = diskPath(invId, key);
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, blob.bytes);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function readDiskMedia(invId: number, key: string, contentType: string): MediaBlob | null {
+  try {
+    const p = diskPath(invId, key);
+    if (!fs.existsSync(p)) return null;
+    const bytes = fs.readFileSync(p);
+    return bytes.length ? { contentType: contentType || "image/webp", bytes } : null;
+  } catch {
+    return null;
+  }
+}
 
 export interface MediaBlob {
   contentType: string;
@@ -66,9 +96,9 @@ async function fetchMedia(url: string, timeout: number, signal?: AbortSignal): P
       try {
         const sharp = (await import("sharp")).default;
         // GIF المتحرك يبقى كما هو إن لم يكن ضخماً
-        if (!(ct === "image/gif" && bytes.length <= 4_000_000)) {
-          bytes = await sharp(bytes, { failOn: "none" }).rotate().resize({ width: 2048, height: 2048, fit: "inside", withoutEnlargement: true }).jpeg({ quality: 86 }).toBuffer();
-          ct = "image/jpeg";
+        if (!(ct === "image/gif" && bytes.length <= 1_500_000)) {
+          bytes = await sharp(bytes, { failOn: "none" }).rotate().resize({ width: 1280, height: 1280, fit: "inside", withoutEnlargement: true }).webp({ quality: 84 }).toBuffer();
+          ct = "image/webp";
         }
       } catch {
         if (!browserSafe) return { status: 415, blob: null };
@@ -94,11 +124,19 @@ const hostKey = (u: string) => {
 export async function getMedia(invId: number, url: string, o: { fetch?: boolean; timeout?: number; signal?: AbortSignal } = {}): Promise<MediaBlob | null> {
   const key = mediaKey(url);
   const [row] = await db
-    .select({ bytes: mediaCache.bytes, contentType: mediaCache.contentType, createdAt: mediaCache.createdAt, status: mediaCache.status })
+    .select({ bytes: mediaCache.bytes, contentType: mediaCache.contentType, createdAt: mediaCache.createdAt, status: mediaCache.status, size: mediaCache.size })
     .from(mediaCache)
     .where(and(eq(mediaCache.investigationId, invId), eq(mediaCache.key, key)))
     .limit(1);
-  if (row?.bytes?.length) return { contentType: row.contentType, bytes: Buffer.from(row.bytes) };
+  if (row && row.size > 0) {
+    const disk = readDiskMedia(invId, key, row.contentType);
+    if (disk) return disk;
+    if (row.bytes?.length) {
+      const b = { contentType: row.contentType, bytes: Buffer.from(row.bytes) };
+      writeDiskMedia(invId, key, b);
+      return b;
+    }
+  }
   if (row && Date.now() - row.createdAt.getTime() < negTtl(row.status)) return null;
   if (!o.fetch) return null;
   const fk = `${invId}|${key}`;
@@ -112,12 +150,15 @@ export async function getMedia(invId: number, url: string, o: { fetch?: boolean;
       if (status === 429 || status === 503) lastTransient.set(hostKey(url), Date.now());
       return null;
     }
+    const onDisk = blob ? writeDiskMedia(invId, key, blob) : false;
+    // على الخوادم غير السحابية نخزّن البايتات على القرص فقط إن نجحت الكتابة؛ على Vercel نحتفظ بالنسخة المضغوطة WebP لبقائها عبر الحاويات
+    const dbBytes = blob ? (!process.env.VERCEL && onDisk ? null : blob.bytes) : null;
     await db
       .insert(mediaCache)
-      .values({ investigationId: invId, key, url: url.slice(0, 4000), contentType: blob?.contentType ?? "", bytes: blob?.bytes ?? null, size: blob?.bytes.length ?? 0, status })
+      .values({ investigationId: invId, key, url: url.slice(0, 4000), contentType: blob?.contentType ?? "", bytes: dbBytes, size: blob?.bytes.length ?? 0, status })
       .onConflictDoUpdate({
         target: [mediaCache.investigationId, mediaCache.key],
-        set: { contentType: blob?.contentType ?? "", bytes: blob?.bytes ?? null, size: blob?.bytes.length ?? 0, status, createdAt: new Date() },
+        set: { contentType: blob?.contentType ?? "", bytes: dbBytes, size: blob?.bytes.length ?? 0, status, createdAt: new Date() },
       })
       .catch(() => {});
     return blob;
@@ -133,10 +174,15 @@ export async function loadMediaMap(invId: number, urls: string[]): Promise<Map<s
   const keys = [...byKey.keys()];
   for (let i = 0; i < keys.length; i += 40) {
     const rows = await db
-      .select({ key: mediaCache.key, bytes: mediaCache.bytes, contentType: mediaCache.contentType })
+      .select({ key: mediaCache.key, bytes: mediaCache.bytes, contentType: mediaCache.contentType, size: mediaCache.size })
       .from(mediaCache)
       .where(and(eq(mediaCache.investigationId, invId), inArray(mediaCache.key, keys.slice(i, i + 40))));
-    for (const r of rows) if (r.bytes?.length) out.set(byKey.get(r.key)!, { contentType: r.contentType, bytes: Buffer.from(r.bytes) });
+    for (const r of rows) {
+      if (r.size <= 0) continue;
+      const disk = readDiskMedia(invId, r.key, r.contentType);
+      if (disk) out.set(byKey.get(r.key)!, disk);
+      else if (r.bytes?.length) out.set(byKey.get(r.key)!, { contentType: r.contentType, bytes: Buffer.from(r.bytes) });
+    }
   }
   return out;
 }

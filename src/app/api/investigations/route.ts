@@ -15,7 +15,7 @@ export const maxDuration = 300;
 
 export async function GET() {
   await ensureRecovery();
-  const rows = await db
+  const baseRows = await db
     .select({
       id: investigations.id,
       seed: investigations.seed,
@@ -28,24 +28,49 @@ export async function GET() {
       retention: investigations.retention,
       owner: investigations.owner,
       options: investigations.options,
-      timelineCount: sql<number>`jsonb_array_length(${investigations.timeline})`,
-      entityCount: sql<number>`(select count(*)::int from ${entities} where ${entities.investigationId} = ${investigations.id} and ${entities.ignored} = false)`,
-      pending: sql<number>`(select count(*)::int from ${entities} where ${entities.investigationId} = ${investigations.id} and ${entities.status} in ('pending','running') and ${entities.ignored} = false)`,
-      done: sql<number>`(select count(*)::int from ${entities} where ${entities.investigationId} = ${investigations.id} and ${entities.status} not in ('pending','running') and ${entities.ignored} = false)`,
+      timelineCount: sql<number>`jsonb_array_length(COALESCE(${investigations.timeline}, '[]'::jsonb))`,
     })
     .from(investigations)
     .orderBy(desc(investigations.id))
     .limit(300);
-  // P-09: ملخّص الإعدادات + بصمتها في القائمة
+
+  const ids = baseRows.map((r) => r.id);
+  const aggMap = new Map<number, { entityCount: number; pending: number; done: number }>();
+  if (ids.length) {
+    const aggRows = await db
+      .select({
+        investigationId: entities.investigationId,
+        entityCount: sql<number>`count(*)::int`,
+        pending: sql<number>`count(*) filter (where ${entities.status} in ('pending','running'))::int`,
+        done: sql<number>`count(*) filter (where ${entities.status} not in ('pending','running'))::int`,
+      })
+      .from(entities)
+      .where(and(inArray(entities.investigationId, ids), eq(entities.ignored, false)))
+      .groupBy(entities.investigationId);
+    for (const a of aggRows) aggMap.set(a.investigationId, a);
+  }
+
+  // P-09: ملخّص الإعدادات + بصمتها في القائمة (استعلام تجميعي واحد بدل 900 استعلام فرعي)
   return NextResponse.json(
-    rows.map(({ options, ...r }) => {
+    baseRows.map(({ options, ...r }) => {
+      const a = aggMap.get(r.id) ?? { entityCount: 0, pending: 0, done: 0 };
       const live = isLive(r.id);
-      const total = (r.done ?? 0) + (r.pending ?? 0);
+      const total = a.done + a.pending;
       const elapsed = Date.now() - new Date(r.createdAt).getTime();
       // P-03 في القائمة: ETA تقديري = المتبقي ÷ معدّل الإنجاز منذ البدء
-      const rate = r.done && elapsed > 0 ? r.done / elapsed : 0;
-      const etaMs = live && r.pending ? (rate ? Math.round(r.pending / rate) : null) : r.pending ? null : 0;
-      return { ...r, configBrief: configBrief(options as Partial<InvOptions>), configHash: fingerprint(options), live, etaMs, pct: total ? Math.round((r.done / total) * 100) : 0 };
+      const rate = a.done && elapsed > 0 ? a.done / elapsed : 0;
+      const etaMs = live && a.pending ? (rate ? Math.round(a.pending / rate) : null) : a.pending ? null : 0;
+      return {
+        ...r,
+        entityCount: a.entityCount,
+        pending: a.pending,
+        done: a.done,
+        configBrief: configBrief(options as Partial<InvOptions>),
+        configHash: fingerprint(options),
+        live,
+        etaMs,
+        pct: total ? Math.round((a.done / total) * 100) : 0,
+      };
     }),
   );
 }

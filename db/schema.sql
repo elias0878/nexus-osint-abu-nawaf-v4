@@ -207,8 +207,29 @@ CREATE INDEX "logs_inv_idx" ON "logs" USING btree ("investigation_id");
 CREATE INDEX "logs_inv_id_idx" ON "logs" USING btree ("investigation_id","id");
 CREATE UNIQUE INDEX "media_cache_inv_key_uq" ON "media_cache" USING btree ("investigation_id","key");
 CREATE INDEX "report_files_inv_idx" ON "report_files" USING btree ("investigation_id");
+CREATE TABLE "face_embeddings" (
+	"id" serial PRIMARY KEY NOT NULL,
+	"investigation_id" integer NOT NULL,
+	"entity_id" integer NOT NULL,
+	"image_url" text NOT NULL,
+	"face_index" integer DEFAULT 0 NOT NULL,
+	"box" jsonb NOT NULL,
+	"age" integer,
+	"gender" text,
+	"confidence" integer DEFAULT 80 NOT NULL,
+	"descriptor" jsonb NOT NULL,
+	"crop_data_url" text,
+	"created_at" timestamp with time zone DEFAULT now() NOT NULL
+);
+
+ALTER TABLE "face_embeddings" ADD CONSTRAINT "face_embeddings_investigation_id_investigations_id_fk" FOREIGN KEY ("investigation_id") REFERENCES "public"."investigations"("id") ON DELETE cascade ON UPDATE no action;
+CREATE UNIQUE INDEX "face_embeddings_inv_img_idx_uq" ON "face_embeddings" USING btree ("investigation_id","image_url","face_index");
+CREATE INDEX "face_embeddings_inv_idx" ON "face_embeddings" USING btree ("investigation_id");
+CREATE INDEX "face_embeddings_ent_idx" ON "face_embeddings" USING btree ("entity_id");
 CREATE INDEX "results_inv_idx" ON "results" USING btree ("investigation_id","entity_id");
 CREATE INDEX "results_inv_module_idx" ON "results" USING btree ("investigation_id","module");
+CREATE INDEX "results_inv_id_idx" ON "results" USING btree ("investigation_id","id");
+CREATE INDEX "results_inv_created_idx" ON "results" USING btree ("investigation_id","created_at");
 CREATE UNIQUE INDEX "users_email_uq" ON "users" USING btree ("email");
 CREATE INDEX "watch_key_idx" ON "watch_snapshots" USING btree ("key");
 
@@ -218,6 +239,7 @@ ALTER TABLE "approvals" ENABLE ROW LEVEL SECURITY;
 ALTER TABLE "auth_events" ENABLE ROW LEVEL SECURITY;
 ALTER TABLE "edges" ENABLE ROW LEVEL SECURITY;
 ALTER TABLE "entities" ENABLE ROW LEVEL SECURITY;
+ALTER TABLE "face_embeddings" ENABLE ROW LEVEL SECURITY;
 ALTER TABLE "investigations" ENABLE ROW LEVEL SECURITY;
 ALTER TABLE "logs" ENABLE ROW LEVEL SECURITY;
 ALTER TABLE "media_cache" ENABLE ROW LEVEL SECURITY;

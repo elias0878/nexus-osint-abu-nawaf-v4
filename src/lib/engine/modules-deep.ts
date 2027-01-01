@@ -20,6 +20,7 @@ import {
   extractUrls,
   fetchAvatarDhash,
   getJson,
+  hostOf,
   http,
   isBoilerplate,
   isGenericName,
@@ -553,13 +554,15 @@ const telegramOsint: ModuleDef = {
         cands.push(...textCandidates(bio, 84, "link", "وصف تيليجرام"));
       }
       if (ctx.opts.scope.collect.tweets) {
-        // الروابط المذكورة داخل المنشورات قد تكون لمقالات أو قنوات خارجية يقتبسها صاحب القناة وليست ملكاً شخصياً له
-        for (const lk of [...new Set(allPostLinks)].slice(0, 10)) {
-          const c = urlToCandidate(lk, 46, "engage", "رابط مشارَك في منشور تيليجرام");
-          if (c) cands.push({ ...c, corroborated: false, terminal: c.type === "domain" });
+        // الروابط المذكورة داخل منشورات القناة: النطاقات المستقلة/الشخصية والحسابات تُمنح ثقة كافية للتفرّع والفحص، بينما الروابط الإخبارية العامة تبقى منخفضة الثقة
+        const TRANSIENT_NEWS = /(^|\.)(wikipedia\.org|bbc\.|cnn\.|aljazeera\.|alarabiya\.|skynewsarabia\.|sabq\.org|okaz\.com\.sa|nytimes\.com|reuters\.com|amazon\.|noon\.com|aliexpress\.|apple\.com|google\.com|spotify\.com)$/i;
+        for (const lk of [...new Set(allPostLinks)].slice(0, 12)) {
+          const isNews = TRANSIENT_NEWS.test(hostOf(lk));
+          const c = urlToCandidate(lk, isNews ? 42 : 66, isNews ? "engage" : "link", "رابط معلن في منشور تيليجرام");
+          if (c) cands.push({ ...c, corroborated: false, terminal: isNews && c.type === "domain" });
         }
-        // ترقية 2026-12-21: تعدين نص الرسائل (بريد/هاتف/حسابات مذكورة في القناة)
-        cands.push(...mineTextCandidates(messages.map((m) => m.text).join("\n"), 54, "engage", "نص منشورات تيليجرام", { platformType: "telegram_account", maxHandles: 8, skipUrls: true }));
+        // تعدين نص الرسائل شاملاً النطاقات المكتوبة بلا مخطط (مثل ant.gav.ac) والبريد والهواتف والحسابات
+        cands.push(...mineTextCandidates(messages.map((m) => m.text).join("\n"), 62, "link", "نص منشورات تيليجرام", { platformType: "telegram_account", maxHandles: 8, skipUrls: false }));
       }
       if (ctx.opts.scope.collect.friends) {
         for (const [fh, count] of [...forwardedHandles.entries()].sort((a, b) => b[1] - a[1]).slice(0, 8)) {
@@ -649,18 +652,32 @@ const youtubeOsint: ModuleDef = {
     const channelId = r.text.match(/"externalId":"(UC[A-Za-z0-9_\-]{22})"/)?.[1] ?? (v.startsWith("UC") ? v : null);
     if (!channelId) return fail("تعذّر استخراج معرّف القناة");
 
-    const title = r.text.match(/<meta property="og:title" content="([^"]+)"/)?.[1] ?? "";
-    const description = r.text.match(/"description":\{"simpleText":"((?:\\.|[^"\\])*)"\}/)?.[1]?.replace(/\\n/g, "\n").replace(/\\"/g, '"') ||
-      r.text.match(/<meta property="og:description" content="([^"]*)"/)?.[1] || "";
+    const title = (r.text.match(/<meta property="og:title" content="([^"]+)"/)?.[1] ?? "").replace(/\s*-\s*YouTube$/i, "").trim();
+    const YT_GENERIC_DESC = /^(Share your videos with friends, family, and the world|مشاركة الفيديوهات مع الأصدقاء والعائلات والعالم|Enjoy the videos and music you love)/i;
+    const rawDesc =
+      r.text.match(/"descriptionPreviewViewModel":\{"description":\{"content":"((?:\\.|[^"\\])*)"/)?.[1]?.replace(/\\n/g, "\n").replace(/\\"/g, '"') ||
+      r.text.match(/"description":\{"simpleText":"((?:\\.|[^"\\])*)"\}/)?.[1]?.replace(/\\n/g, "\n").replace(/\\"/g, '"') ||
+      r.text.match(/<meta property="og:description" content="([^"]*)"/)?.[1] ||
+      "";
+    const description = YT_GENERIC_DESC.test(rawDesc.trim()) ? "" : rawDesc;
     const avatar = r.text.match(/<meta property="og:image" content="([^"]+)"/)?.[1] ?? "";
-    const subText = r.text.match(/"subscriberCountText":\{"simpleText":"([^"]+)"\}/)?.[1] ?? r.text.match(/([\d.,KMB]+)\s+subscribers/i)?.[1] ?? null;
+    const subText =
+      r.text.match(/"subscriberCountText":\{"simpleText":"([^"]+)"\}/)?.[1] ??
+      r.text.match(/"content":"([\d.,KMB]+\s*(?:subscribers|مشترك[^"]*))"/)?.[1] ??
+      r.text.match(/([\d.,KMB]+)\s+subscribers/i)?.[1] ??
+      null;
     const country = r.text.match(/"country":\{"simpleText":"([^"]+)"\}/)?.[1] ?? null;
 
-    // فك روابط القناة المعلنة (youtube.com/redirect?q=...)
+    // فك روابط القناة المعلنة (youtube.com/redirect?q=... + channelExternalLinkViewModel)
     const extLinks = new Set<string>();
     for (const m of r.text.matchAll(/https?:\/\/(?:www\.)?youtube\.com\/redirect\?[^"\\]+/g)) {
       const clean = unwrapYoutubeRedirect(m[0].replace(/\\u0026/g, "&"));
       if (/^https?:\/\//i.test(clean) && !clean.includes("youtube.com")) extLinks.add(clean);
+    }
+    for (const m of r.text.matchAll(/"link":\{"content":"([^"]+\.[^"]+)"/g)) {
+      const rawL = m[1].replace(/\\u0026/g, "&").replace(/\\\//g, "/").trim();
+      const fullL = /^https?:\/\//i.test(rawL) ? rawL : `https://${rawL}`;
+      if (!/youtube\.com|google\.com/i.test(fullL)) extLinks.add(fullL);
     }
 
     // خلاصة الفيديوهات الرسمية عبر RSS (دقيقة وسريعة وبدون أي حجب!)
@@ -1042,20 +1059,28 @@ const fediverseOsint: ModuleDef = {
 
 /* =============================== 7. linkhub_osint (تفكيك مجمّعات الروابط Linktree/Beacons/Bento...) =============================== */
 
+export function isLinkhubCandidateUrl(url: string, platform?: unknown): boolean {
+  if (!/^https?:\/\//i.test(url)) return false;
+  const cls = classifyUrl(url);
+  if (cls?.linkHub || LINKHUB_PLATFORMS.has(String(platform ?? ""))) return true;
+  if (/(^|\.)(linktr\.ee|beacons\.ai|bento\.me|solo\.to|bio\.link|carrd\.co|allmylinks\.com|taplink\.cc|taplink\.at|lnk\.bio|campsite\.bio|heylink\.me|lit\.link|direct\.me|mez\.ink|milkshake\.app|stan\.store|about\.me)$/i.test(hostOf(url))) return true;
+  return /\/(accounts|links|bio|socials|my-links)\/?(?:[?#].*)?$/i.test(url);
+}
+
 const linkhubOsint: ModuleDef = {
   id: "linkhub_osint",
-  name: "تفكيك صفحات تجميع الروابط (Linktree · Beacons · Bento · Solo.to · Carrd)",
+  name: "تفكيك صفحات تجميع الروابط (Linktree · Beacons · Bento · صفحات الحسابات المخصّصة)",
   category: "profile",
   accepts: ["account", "url"],
+  acceptsValue: (v) => isLinkhubCandidateUrl(v),
   description:
-    "يفكك بيانات JSON المضمّنة (__NEXT_DATA__) في صفحات Link-in-Bio ليستخرج كل حسابات الهدف ومتاجره وبريده بدقة عالية وبلا ضجيج قوائم المنصة.",
+    "يفكك بيانات JSON المضمّنة (__NEXT_DATA__) وبنية DOM في صفحات Link-in-Bio وصفحات تجميع الحسابات المخصّصة (/accounts · /links) ليستخرج كل حسابات الهدف ومتاجره وهواتفه وبريده بدقة عالية.",
   async run(ctx) {
     const url = ctx.entity.value;
-    if (!/^https?:\/\//i.test(url)) return ok({ skipped: true }, [], { engine: "linkhub" });
-    const cls = classifyUrl(url);
-    if (!cls?.linkHub && !LINKHUB_PLATFORMS.has(String(ctx.entity.data?.platform ?? ""))) {
+    if (!isLinkhubCandidateUrl(url, ctx.entity.data?.platform)) {
       return ok({ skipped: "ليست صفحة مجمّع روابط" }, [], { engine: "linkhub" });
     }
+    const cls = classifyUrl(url);
 
     const r = await http(url, { timeout: 14000, signal: ctx.signal, maxBytes: 1_200_000 });
     if (!r.ok) return fail(`صفحة الروابط غير متاحة (HTTP ${r.status})`, { url });
@@ -1109,6 +1134,13 @@ const linkhubOsint: ModuleDef = {
     }
 
     if (isBoilerplate(bio)) bio = "";
+    if (avatar && !/^https?:\/\//i.test(avatar)) {
+      try {
+        avatar = new URL(avatar, url).toString();
+      } catch {
+        avatar = "";
+      }
+    }
     const avatarDhash = avatar ? await fetchAvatarDhash(avatar, ctx.signal) : null;
     const allUrls = extractedLinks.map((x) => x.url);
     const corr =

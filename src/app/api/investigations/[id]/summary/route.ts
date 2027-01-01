@@ -7,6 +7,7 @@ type Ctx = { params: Promise<{ id: string }> };
 
 export async function GET(req: Request, { params }: Ctx) {
   const id = Number((await params).id);
+  if (!Number.isFinite(id) || id <= 0) return NextResponse.json({ error: "غير موجود" }, { status: 404 });
   const s = await buildSummary(id);
   if (!s) return NextResponse.json({ error: "غير موجود" }, { status: 404 });
   if (new URL(req.url).searchParams.get("format") === "md") {

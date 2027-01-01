@@ -66,7 +66,7 @@ export async function POST(req: Request) {
   const [fresh] = await db.update(users).set({ failedLogins: 0, lockedUntil: null, lastLoginAt: new Date(), lastLoginIp: ip || null }).where(eq(users.id, u.id)).returning();
   const s = newSession(u.id, u.sessionVersion, Boolean(body.remember));
   await audit(req, { userId: u.id, email, event: "login_ok", detail: body.remember ? "تذكّرني (30 يوماً)" : "جلسة 12 ساعة" });
-  const res = NextResponse.json({ ok: true, user: publicUser(fresh), mustChangePassword: fresh.mustChangePassword });
-  res.cookies.set(SESSION_COOKIE, s.token, cookieOptions(s.maxAge));
+  const res = NextResponse.json({ ok: true, user: publicUser(fresh), mustChangePassword: fresh.mustChangePassword, sessionToken: s.token });
+  res.cookies.set(SESSION_COOKIE, s.token, cookieOptions(s.maxAge, req));
   return res;
 }

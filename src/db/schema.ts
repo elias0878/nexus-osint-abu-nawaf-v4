@@ -106,6 +106,8 @@ export const results = pgTable(
   (t) => [
     index("results_inv_idx").on(t.investigationId, t.entityId),
     index("results_inv_module_idx").on(t.investigationId, t.module),
+    index("results_inv_id_idx").on(t.investigationId, t.id),
+    index("results_inv_created_idx").on(t.investigationId, t.createdAt),
   ],
 );
 
@@ -294,3 +296,30 @@ export const reportFiles = pgTable(
   },
   (t) => [index("report_files_inv_idx").on(t.investigationId)],
 );
+
+/** البصمات البيومترية للوجوه (128D Neural Face Embeddings) للمطابقة عبر المنصات والتحقيقات */
+export const faceEmbeddings = pgTable(
+  "face_embeddings",
+  {
+    id: serial("id").primaryKey(),
+    investigationId: integer("investigation_id")
+      .notNull()
+      .references(() => investigations.id, { onDelete: "cascade" }),
+    entityId: integer("entity_id").notNull(),
+    imageUrl: text("image_url").notNull(),
+    faceIndex: integer("face_index").notNull().default(0),
+    box: jsonb("box").$type<{ x: number; y: number; w: number; h: number }>().notNull(),
+    age: integer("age"),
+    gender: text("gender"),
+    confidence: integer("confidence").notNull().default(80),
+    descriptor: jsonb("descriptor").$type<number[]>().notNull(),
+    cropDataUrl: text("crop_data_url"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    uniqueIndex("face_embeddings_inv_img_idx_uq").on(t.investigationId, t.imageUrl, t.faceIndex),
+    index("face_embeddings_inv_idx").on(t.investigationId),
+    index("face_embeddings_ent_idx").on(t.entityId),
+  ],
+);
+

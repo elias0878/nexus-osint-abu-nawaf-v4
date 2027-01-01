@@ -1,13 +1,11 @@
 // بوابة المصادقة الإلزامية: لا صفحة ولا واجهة برمجية بدون جلسة صالحة.
-// - يتحقق من توقيع الرمز، ثم من المستخدم في قاعدة البيانات (نشِط · غير مقفل · نسخة الجلسة مطابقة) مع ذاكرة 15 ثانية.
-// - يحقن هوية موثوقة في ترويسات الطلب (x-nexus-uid/role/caps/...) بعد حذف أي ترويسات مماثلة أرسلها العميل.
-// - يجدّد الرمز تلقائياً بعد منتصف عمره (جلسة منزلقة).
+// - يدعم الكوكي القياسي (HttpOnly) + ترويسة x-nexus-session / معامل _nst الموقَّع HMAC-SHA256 لضمان عمل المعاينات المضمّنة (iframe) حتى عند حظر المتصفح لكوكيز الطرف الثالث.
 import { NextResponse, type NextRequest } from "next/server";
 import { eq } from "drizzle-orm";
 import { db } from "@/db";
 import { users } from "@/db/schema";
 import { decisionCaps, effectiveCaps } from "@/lib/auth/perms";
-import { cookieOptions, newSession, SESSION_COOKIE, verifySession } from "@/lib/auth/token";
+import { cookieOptions, newSession, SESSION_COOKIE, SESSION_TTL_SEC, verifySession } from "@/lib/auth/token";
 
 const PUBLIC_PATHS = [/^\/login(?:\/|$)/, /^\/api\/auth\/login$/, /^\/api\/health(?:\/|$)/, /^\/api\/cron\//, /^\/api\/investigations\/\d+\/continue$/, /^\/brand\//, /^\/favicon\.ico$/, /^\/robots\.txt$/];
 const PASSWORD_PATHS = [/^\/account(?:\/|$)/, /^\/api\/auth\//];
@@ -33,11 +31,15 @@ function deny(req: NextRequest, reason: string, clear = true) {
     res = NextResponse.json({ error: reason === "must_change_password" ? "يجب تغيير كلمة المرور أولاً" : "يلزم تسجيل الدخول", code: reason }, { status: reason === "must_change_password" ? 403 : 401 });
   } else {
     const url = req.nextUrl.clone();
+    url.searchParams.delete("_nst");
+    const cleanSearch = url.search;
     url.pathname = reason === "must_change_password" ? "/account" : "/login";
-    url.search = reason === "must_change_password" ? "?force=1" : p && p !== "/" ? `?next=${encodeURIComponent(p + req.nextUrl.search)}` : "";
+    url.search = reason === "must_change_password" ? "?force=1" : p && p !== "/" ? `?next=${encodeURIComponent(p + cleanSearch)}` : "";
     res = NextResponse.redirect(url);
   }
-  if (clear && reason !== "must_change_password") res.cookies.set(SESSION_COOKIE, "", { path: "/", maxAge: 0 });
+  if (clear && reason !== "must_change_password" && req.cookies.get(SESSION_COOKIE)) {
+    res.cookies.set(SESSION_COOKIE, "", cookieOptions(0, req));
+  }
   return res;
 }
 
@@ -46,26 +48,32 @@ export async function proxy(req: NextRequest) {
   const headers = new Headers(req.headers);
   for (const h of IDENTITY_HEADERS) headers.delete(h);
 
-  const tok = req.cookies.get(SESSION_COOKIE)?.value;
+  const cookieTok = req.cookies.get(SESSION_COOKIE)?.value;
+  const headerTok = req.headers.get("x-nexus-session");
+  const queryTok = req.nextUrl.searchParams.get("_nst");
+  const tok = cookieTok || headerTok || queryTok || undefined;
   const sess = verifySession(tok);
 
   if (PUBLIC_PATHS.some((r) => r.test(path))) {
-    // صفحة الدخول لمن لديه جلسة صالحة → الرئيسية
     if (sess && path === "/login") {
       const u = await loadUser(sess.u).catch(() => null);
-      if (u && u.active && u.sessionVersion === sess.v) return NextResponse.redirect(new URL(req.nextUrl.searchParams.get("next") || "/", req.url));
+      if (u && u.active && u.sessionVersion === sess.v) {
+        const dest = new URL(req.nextUrl.searchParams.get("next") || "/", req.url);
+        if (!cookieTok && tok) dest.searchParams.set("_nst", tok);
+        return NextResponse.redirect(dest);
+      }
     }
     return NextResponse.next({ request: { headers } });
   }
 
-  if (!sess) return deny(req, tok ? "session_invalid" : "unauthenticated", Boolean(tok));
+  if (!sess) return deny(req, tok ? "session_invalid" : "unauthenticated", Boolean(cookieTok));
   let u: U | null;
   try {
     u = await loadUser(sess.u);
   } catch {
     return NextResponse.json({ error: "تعذّر التحقق من الجلسة (قاعدة البيانات)" }, { status: 503 });
   }
-  if (!u || !u.active || u.sessionVersion !== sess.v) return deny(req, "session_revoked");
+  if (!u || !u.active || u.sessionVersion !== sess.v) return deny(req, "session_revoked", Boolean(cookieTok));
   if (u.mustChangePassword && !PASSWORD_PATHS.some((r) => r.test(path))) return deny(req, "must_change_password", false);
 
   const caps = effectiveCaps({ role: u.role, isOwner: u.isOwner, permissions: u.permissions });
@@ -79,11 +87,12 @@ export async function proxy(req: NextRequest) {
   headers.set("x-nexus-decide", decide.join(","));
 
   const res = NextResponse.next({ request: { headers } });
-  // تجديد منزلق بعد منتصف عمر الرمز
   const now = Math.floor(Date.now() / 1000);
   if (sess.e - now < (sess.e - sess.i) / 2) {
     const n = newSession(u.id, u.sessionVersion, Boolean(sess.r));
-    res.cookies.set(SESSION_COOKIE, n.token, cookieOptions(n.maxAge));
+    res.cookies.set(SESSION_COOKIE, n.token, cookieOptions(n.maxAge, req));
+  } else if (queryTok && !cookieTok && tok) {
+    res.cookies.set(SESSION_COOKIE, tok, cookieOptions(Math.max(60, sess.e - now || SESSION_TTL_SEC), req));
   }
   return res;
 }

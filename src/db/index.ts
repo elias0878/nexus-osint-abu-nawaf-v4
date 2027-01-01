@@ -21,7 +21,7 @@ export const pool =
     max: serverless ? 5 : 15,
     // أفضل ممارسات Vercel (2026): idle 5ث وإخفاق سريع 2ث بدل الانتظار 15ث — التحديث 2026-12-20
     idleTimeoutMillis: serverless ? 5_000 : 30_000,
-    connectionTimeoutMillis: 2_000,
+    connectionTimeoutMillis: serverless ? 8_000 : 5_000,
   });
 
 globalForDb.__arenaNextJsPostgresqlPool = pool;

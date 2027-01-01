@@ -130,7 +130,7 @@ const HANDLE_STOP =
   /^(official|stories|story|live|video|videos|follow|follower|followers|following|account|accounts|user|username|profile|channel|group|page|post|posts|link|links|bio|here|com|www|http|https|and|the|for|with|from|gmail|hotmail|yahoo|outlook|dm|add|me|my|you|your|now|new|free|app|web|site|premium|shorts|reels|lens|lenses|spotlight|music|shop|ads|bot|info|contact|email|whatsapp|snapchat|snap|instagram|insta|telegram|twitter|tiktok|facebook|youtube|threads|twitch|discord|github|linkedin|reddit|on|at|by|is|or|to|in|of|vs|feat|via|not|only|all|get|see|join|chat|us|our|creator|creators|marketing|manager|growth|viral|trend|trending|foryou|foryoupage|fyp|algorithm|downloader|download|api|hack|hacks|hacker|blog|blogs|repo|repos|repository|source|code|docs|issue|issues|project|projects|wiki|status|about|help|support|team|org|download|downloads)$/i;
 
 const CUE_OWN =
-  /(حساب(?:ي|اتي|نا|اتنا)(?:\s*الثاني|\s*البديل|\s*الاساسي|\s*الأساسي|\s*الرسمي)?|موقع(?:ي|نا)|الموقع الرسمي|قنات(?:ي|نا)|القناة الرسمية|جروب(?:ي|نا)|مجموعت(?:ي|نا)|سناب(?:ي|نا)|رقم(?:ي|نا)|[إا]يميل(?:ي|نا)|بريد(?:ي|نا)|للتواصل|ل?لتواصل|تواصل(?:وا)?\s*(?:معي|معنا|خاص)?|راسلني|راسلنا|كلمني|خاص|الخاص|بوت|ضيفوني|[أا]ضيفوني|تابعوني|تابعونا|للاستفسار|للطلب|للحجز|للاعلان|للإعلان|الاعلانات|\bmy\b|\bour\b|follow me|add me|contact|reach|dm\b|direct|message me|hit me|text me|email me|write (?:me|to)|inquir|booking|business|main acc|backup|second acc|alt acc|official (?:site|web)|website|portfolio|본계정|문의|📩|📧|✉|📮|📲|📱|📞|☎|💌|🔗)/i;
+  /(حساب(?:ي|اتي|نا|اتنا)(?:\s*الثاني|\s*البديل|\s*الاساسي|\s*الأساسي|\s*الرسمي)?|موقع(?:ي|نا)|الموقع الرسمي|الرابط الرسمي|فريق\s+[\u0621-\u064A]{2,}|خدماتنا|أعمالنا|اعمالنا|دائما\s+معكم|قنات(?:ي|نا)|القناة الرسمية|جروب(?:ي|نا)|مجموعت(?:ي|نا)|سناب(?:ي|نا)|رقم(?:ي|نا)|[إا]يميل(?:ي|نا)|بريد(?:ي|نا)|للتواصل|ل?لتواصل|تواصل(?:وا)?\s*(?:معي|معنا|خاص)?|راسلني|راسلنا|كلمني|خاص|الخاص|بوت|ضيفوني|[أا]ضيفوني|تابعوني|تابعونا|للاستفسار|للطلب|للحجز|للاعلان|للإعلان|الاعلانات|\bmy\b|\bour\b|follow me|add me|contact|reach|dm\b|direct|message me|hit me|text me|email me|write (?:me|to)|inquir|booking|business|main acc|backup|second acc|alt acc|official (?:site|web)|website|portfolio|본계정|문의|📩|📧|✉|📮|📲|📱|📞|☎|💌|🔗)/i;
 const CUE_RELATED =
   /(زوجتي|زوجي|زوجة|زوج|خطيبتي|خطيبي|أخوي|اخوي|أخي|اخي|أختي|اختي|ابني|بنتي|ابوي|أبوي|والدي|امي|أمي|صديقي|صديقتي|صاحبي|رفيقي|حبيبي|حبيبتي|شريكي|شريك|wife|husband|wifey|hubby|brother|sister|girlfriend|boyfriend|\bgf\b|\bbf\b|partner|fianc[ée]e?|\bson\b|daughter|\bmom\b|\bdad\b|bestie|best ?friend|co-?founder|💍|👫|👩‍❤️‍👨)/i;
 const CUE_CREDIT = /(\bvia\b|credits?|\bcr\b|\brt\b|repost|re-?post from|photo by|shot by|filmed by|edit(?:ed)? by|video by|source|تصوير|مونتاج|منقول|المصدر|بواسطة|تصميم|نقلا عن|نقلاً عن|📸|📷|🎥)\s*[:：\-|]?\s*@?$/i;
@@ -266,11 +266,16 @@ export function mineText(raw: string, o: MineOpts = {}): Mined {
     res.findings.push(f);
   };
   const ctxOf = (i: number, len: number) => {
-    const before = t.slice(Math.max(0, i - 46), i);
+    const before = t.slice(Math.max(0, i - 64), i);
     const after = t.slice(i + len, i + len + 26);
-    // سياق الملكية يُقرأ من نفس السطر/الجملة فقط — كي لا يسري «حسابي» على كل ما بعده
-    const line = before.split(/[\n.!؟?…]/).pop() ?? before;
-    const rel = line.slice(-30).match(CUE_RELATED) ?? after.slice(0, 16).split("\n")[0].match(CUE_RELATED);
+    // سياق الملكية يُقرأ من نفس السطر، مع ضمّ السطر السابق فقط إن كان عنواناً/تسمية خالياً من معرّف أو رابط (مثل «الموقع الرسمي:\nant.gav.ac»)
+    const sentences = before.split(/[.!؟?…]/).pop() ?? before;
+    const lines = sentences.split("\n");
+    const curLine = lines[lines.length - 1] ?? "";
+    const prevLine = lines.length >= 2 ? lines[lines.length - 2] ?? "" : "";
+    const prevIsHeader = prevLine.trim().length > 0 && prevLine.trim().length <= 36 && !/@\w|https?:\/\/|\.[a-z]{2,4}\b/i.test(prevLine);
+    const line = prevIsHeader ? `${prevLine} ${curLine}` : curLine;
+    const rel = line.slice(-36).match(CUE_RELATED) ?? after.slice(0, 16).split("\n")[0].match(CUE_RELATED);
     return { own: CUE_OWN.test(line), related: rel?.[1], credit: CUE_CREDIT.test(before.slice(-24)) };
   };
 
@@ -609,8 +614,18 @@ export function mineItems(items: TextItem[], o: { platformType?: string; countri
       conf = f.from === "bio" ? 60 : f.times >= 3 ? 60 : f.times === 2 ? 52 : 40;
       origin = "engage";
     } else if (isAcct && f.from === "bio" && (f.own || like) && !f.relatedAs && !f.credit && o.trusted) corroborated = !f.data?.mention || like || f.own;
-    if ((f.type === "domain" || f.type === "url") && f.from === "own_post" && !f.own && f.times < 2) conf = 40; // رابط خبر/متجر عابر
-    if (f.type === "domain" && f.from === "page") conf = 40;
+    if ((f.type === "domain" || f.type === "url") && f.from === "own_post" && !f.own && f.times < 2) {
+      const h = hostOf(f.data?.url ? String(f.data.url) : `https://${f.value}`);
+      const isTransientMediaOrShop =
+        /(^|\.)(wikipedia\.org|bbc\.(com|co\.uk)|cnn\.com|aljazeera\.net|alarabiya\.net|skynewsarabia\.com|sabq\.org|okaz\.com\.sa|nytimes\.com|theguardian\.com|reuters\.com|bloomberg\.com|forbes\.com|amazon\.[a-z.]+|amzn\.to|noon\.com|aliexpress\.com|ebay\.com|apple\.com|google\.com|spotify\.com|soundcloud\.com|netflix\.com|shahid\.mbc\.net)$/i.test(h);
+      // نطاق مستقل/شخصي يكتبه الهدف في منشوره الخاص (مثل ant.gav.ac) لا يُسقط كخبر عابر
+      conf = isTransientMediaOrShop || f.type === "url" ? 40 : Math.max(56, conf - 6);
+    }
+    if (f.type === "domain" && f.from === "page") {
+      const h = hostOf(`https://${f.value}`);
+      const isTransient = /(^|\.)(wikipedia\.org|bbc\.|cnn\.|aljazeera\.|alarabiya\.|amazon\.|google\.|apple\.|cloudflare\.|w3\.org|schema\.org|creativecommons\.org|mozilla\.org|fonts\.|jsdelivr\.|unpkg\.)/i.test(h);
+      conf = o.trusted && !isTransient && f.own ? Math.max(58, conf) : 40;
+    }
     // رابط عابر بجوار ذكر الهدف في صفحة غيره: لا يُعدّ من بياناته إلا بتسمية صريحة أو تكرار أو تشابه المعرّف
     if (f.from === "search" && /^رابط (?:في|مكتوب)/.test(f.how) && !f.own && !like && f.times < 2) conf = 40;
     if (f.relatedAs) {

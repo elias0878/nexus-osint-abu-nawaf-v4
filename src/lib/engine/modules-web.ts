@@ -16,6 +16,7 @@ import {
   dHashDistance,
   extractCryptoAddresses,
   extractEmails,
+  extractPersonNamesFromDisplay,
   extractPhones,
   getJson,
   handleEntropy,
@@ -259,7 +260,7 @@ const webSearch: ModuleDef = {
     const primary = plans.shift();
     if (primary) await runQuery(primary);
     // المحرك الذي أعاد نتيجة فارغة يمكن أن يفيد بدورك آخر؛ المحجوب/المتعثر لا يُعاد استدعاؤه في هذه الوحدة.
-    const viable = new Set(engineAgg.values().filter((s) => s.status === "ok" || s.status === "empty").map((s) => s.engine));
+    const viable = new Set([...engineAgg.values()].filter((s) => s.status === "ok" || s.status === "empty").map((s) => s.engine));
     if (plans.length && viable.size && !ctx.signal.aborted && Date.now() - t0 < 30_000) {
       // إن لم يلتقط الاستعلام الأساسي شيئاً نجرّب دوركاً واحداً فقط كبديل منخفض الكلفة، لا كل خطة البحث.
       const follow = plans.slice(0, engineAgg.size && [...engineAgg.values()].some((s) => s.status === "ok") ? plans.length : 1);
@@ -711,8 +712,15 @@ const emailOsint: ModuleDef = {
           accounts: en.accounts,
         };
         const nm = en.name?.formatted || en.displayName;
-        if (nm && looksLikeRealName(nm)) {
-          cands.push({ type: "name", value: nm, relation: "الاسم في Gravatar", confidence: 90, origin: "self", corroborated: true });
+        const parsedNames = extractPersonNamesFromDisplay(nm, en.preferredUsername ?? base);
+        (data.gravatar as Record<string, unknown>).extracted_names = parsedNames.names;
+        (data.gravatar as Record<string, unknown>).kunyas = parsedNames.kunyas;
+        (data.gravatar as Record<string, unknown>).roles = parsedNames.roles;
+        for (const cleanNm of parsedNames.names) {
+          cands.push({ type: "name", value: cleanNm, relation: "الاسم في Gravatar", confidence: 90, origin: "self", corroborated: true });
+        }
+        if (en.aboutMe) {
+          cands.push(...textCandidates(en.aboutMe, 86, "self", "السيرة في Gravatar"));
         }
         if (en.currentLocation) {
           cands.push({ type: "location", value: en.currentLocation, relation: "الموقع في Gravatar", confidence: 82, origin: "self", corroborated: true });
@@ -805,7 +813,6 @@ const emailOsint: ModuleDef = {
             os: s.operating_system,
             computer: s.computer_name,
           })),
-          message: hr.data.message,
         };
       }
     } catch {
@@ -1079,9 +1086,9 @@ async function archiveRaw(url: string, o: HttpOpts & { retries?: number }): Prom
       try {
         const r = await http(url, { ...o, trusted: true });
         if (r.status === 429 || r.status === 503) {
-          if (++arcBrk.fails >= 2) {
-            arcBrk.until = Date.now() + 3 * 60_000;
-            arcBrk.fails = 1;
+          if (++arcBrk.fails >= 6) {
+            arcBrk.until = Date.now() + 30_000;
+            arcBrk.fails = 2;
           }
           // نعيد الرد فوراً حتى يفعّل مسار fallback/التأجيل في الوحدة، لا تراجع طويل داخل كل طلب.
           return r;
@@ -1097,42 +1104,85 @@ async function archiveRaw(url: string, o: HttpOpts & { retries?: number }): Prom
   });
 }
 
+const cdxBrokerCache = new Map<string, { at: number; limit: number; rows: CdxRow[] }>();
+const cdxInflight = new Map<string, Promise<CdxRow[]>>();
+const CDX_TTL_MS = 20 * 60_000;
+
+function applyClientCollapse(rows: CdxRow[], collapse?: string, limit?: number): CdxRow[] {
+  let out = rows;
+  if (collapse) {
+    const seen = new Set<string>();
+    const [field, prefixLen] = collapse.split(":");
+    const n = prefixLen ? Number(prefixLen) : 0;
+    out = rows.filter((r) => {
+      const raw = field === "digest" ? r.digest : field === "timestamp" ? r.timestamp : field === "urlkey" || field === "original" ? r.original.toLowerCase() : r.timestamp;
+      const k = n > 0 ? raw.slice(0, n) : raw;
+      if (seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    });
+  }
+  return limit != null && out.length > limit ? out.slice(0, limit) : out;
+}
+
 export async function cdx(
   url: string,
   opts: { limit?: number; collapse?: string; matchType?: string; filter?: string[]; signal?: AbortSignal; page?: number; timeout?: number; retries?: number } = {},
 ): Promise<CdxRow[]> {
-  const p = new URLSearchParams({
-    url,
-    output: "json",
-    fl: "timestamp,original,statuscode,mimetype,digest",
-  });
-  // وضع الصفحات (page=N) يقرأ فهرس zipnum مباشرة: أسرع 4–6 مرات من limit+collapse في استعلامات البادئة الكبيرة
-  if (opts.page != null) p.set("page", String(opts.page));
-  else p.set("limit", String(opts.limit ?? 150));
-  if (opts.collapse && opts.page == null) p.set("collapse", opts.collapse);
-  if (opts.matchType) p.set("matchType", opts.matchType);
-  for (const f of opts.filter ?? []) p.append("filter", f);
-  const r = await archiveHttp(`https://web.archive.org/cdx/search/cdx?${p}`, {
-    timeout: opts.timeout ?? 25000,
-    signal: opts.signal,
-    maxBytes: opts.page != null ? 8_000_000 : 4_000_000,
-    retries: opts.retries ?? 1,
-  });
-  if (!r.ok) {
-    // 5xx في وضع الصفحات (فهرس zipnum مضغوط) → محاولة بديلة بالحد العادي بعد مهلة قصيرة
-    if (opts.page != null && r.status >= 500 && r.status !== 504 && !opts.signal?.aborted) {
-      await sleep(2500);
-      return cdx(url, { ...opts, page: undefined, limit: opts.limit ?? 1500, timeout: Math.max(opts.timeout ?? 25000, 40000) });
+  const normUrl = url.trim().replace(/^https?:\/\//i, "").replace(/\/+$/, "");
+  const filterKey = (opts.filter ?? []).slice().sort().join("|");
+  const brokerKey = `${normUrl}|${opts.matchType ?? "exact"}|${opts.page ?? "nopage"}|${filterKey}`;
+  const reqLimit = opts.page != null ? 999_999 : (opts.limit ?? 150);
+
+  const cached = cdxBrokerCache.get(brokerKey);
+  if (cached && Date.now() - cached.at < CDX_TTL_MS && cached.limit >= reqLimit) {
+    return applyClientCollapse(cached.rows, opts.collapse, opts.page != null ? undefined : reqLimit);
+  }
+
+  const running = cdxInflight.get(brokerKey);
+  if (running) {
+    const base = await running;
+    return applyClientCollapse(base, opts.collapse, opts.page != null ? undefined : reqLimit);
+  }
+
+  const fetchLimit = opts.page != null ? undefined : Math.max(reqLimit, 300);
+  const job = (async (): Promise<CdxRow[]> => {
+    const p = new URLSearchParams({
+      url,
+      output: "json",
+      fl: "timestamp,original,statuscode,mimetype,digest",
+    });
+    if (opts.page != null) p.set("page", String(opts.page));
+    else p.set("limit", String(fetchLimit ?? 300));
+    if (opts.matchType) p.set("matchType", opts.matchType);
+    for (const f of opts.filter ?? []) p.append("filter", f);
+    const r = await archiveHttp(`https://web.archive.org/cdx/search/cdx?${p}`, {
+      timeout: opts.timeout ?? 25000,
+      maxBytes: opts.page != null ? 8_000_000 : 4_000_000,
+      retries: opts.retries ?? 1,
+    });
+    if (!r.ok) {
+      if (opts.page != null && r.status >= 500 && r.status !== 504 && !opts.signal?.aborted) {
+        await sleep(2000);
+        return cdx(url, { ...opts, page: undefined, limit: opts.limit ?? 1500, timeout: Math.max(opts.timeout ?? 25000, 40000) });
+      }
+      throw new Error(`Wayback HTTP ${r.status}`);
     }
-    throw new Error(`Wayback HTTP ${r.status}`);
-  }
-  let arr: string[][] = [];
-  try {
-    arr = JSON.parse(r.text);
-  } catch {
-    return [];
-  }
-  return arr.slice(1).filter((x) => x && x[0]).map((x) => ({ timestamp: x[0], original: x[1], status: x[2], mime: x[3], digest: x[4] }));
+    let arr: string[][] = [];
+    try {
+      arr = JSON.parse(r.text);
+    } catch {
+      return [];
+    }
+    const rows = arr.slice(1).filter((x) => x && x[0]).map((x) => ({ timestamp: x[0], original: x[1], status: x[2], mime: x[3], digest: x[4] }));
+    if (cdxBrokerCache.size > 600) cdxBrokerCache.delete(cdxBrokerCache.keys().next().value as string);
+    cdxBrokerCache.set(brokerKey, { at: Date.now(), limit: fetchLimit ?? 999_999, rows });
+    return rows;
+  })().finally(() => cdxInflight.delete(brokerKey));
+
+  cdxInflight.set(brokerKey, job);
+  const rows = await job;
+  return applyClientCollapse(rows, opts.collapse, opts.page != null ? undefined : reqLimit);
 }
 
 let ccIndexApiCache: { at: number; api: string | null } | null = null;

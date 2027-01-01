@@ -1,5 +1,6 @@
 import { decodeEntities } from "@/lib/format";
 import { classifyUrl, entityUrl, isXPostUrl } from "@/lib/detect";
+import { mineText } from "./text-miner";
 import type { AnchorProfile, Candidate, Origin } from "./types";
 import {
   dHashDistance,
@@ -28,6 +29,9 @@ const SHARED_PLATFORM_ROOTS = [
   "tangled.sh",
   "pages.dev",
   "vercel.app",
+  "arcada.app",
+  "lovable.app",
+  "bolt.host",
   "netlify.app",
   "web.app",
   "firebaseapp.com",
@@ -246,7 +250,7 @@ export function directProfileSearchLead(input: {
   };
 }
 
-/** مرشّحون من نص سيرة/وصف يخص الهدف نفسه */
+/** مرشّحون من نص سيرة/وصف يخص الهدف نفسه (مربوط بمنجم النصوص المتقدم لالتقاط النطاقات العارية والروابط المكسورة والحسابات المسمّاة) */
 export function textCandidates(text: string, base: number, origin: Origin, relation = "bio"): Candidate[] {
   const out: Candidate[] = [];
   if (!text) return out;
@@ -271,6 +275,27 @@ export function textCandidates(text: string, base: number, origin: Origin, relat
   for (const u of extractUrls(text)) {
     const c = urlToCandidate(u, base - 4, origin, relation);
     if (c) out.push(c);
+  }
+  // دمج مخرجات منجم النصوص المتقدم (النطاقات بلا مخطط مثل (ant.xo.je)، و https/ant.gav.ac، و wa.me، والحسابات المسمّاة)
+  const mined = mineText(text, { kind: origin === "self" || origin === "link" ? "bio" : "own_post" });
+  const seen = new Set(out.map((c) => `${c.type}:${String(c.value).toLowerCase()}`));
+  for (const f of mined.findings) {
+    if (f.credit || f.relatedAs) continue;
+    if (f.type === "location" || f.type === "name") continue; // الأسماء والمواقع لها مسارات تحققها المستقلة
+    if (f.data?.mention && !f.own) continue;
+    const k = `${f.type}:${String(f.value).toLowerCase()}`;
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push({
+      type: f.type,
+      value: f.value,
+      label: f.label,
+      relation: `${relation} (${f.how})`,
+      confidence: Math.max(48, Math.min(base, Math.round((base * f.certainty) / 94))),
+      origin,
+      corroborated: corr && (f.own || f.certainty >= 88),
+      data: f.data,
+    });
   }
   return out;
 }

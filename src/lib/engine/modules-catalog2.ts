@@ -12,7 +12,7 @@ import { decodeEntities } from "@/lib/format";
 import { dedupeCandidates, stripTags, textCandidates } from "./helpers";
 import { ghHeaders } from "./modules-social";
 import { fail, ok, type Candidate, type ModuleDef } from "./types";
-import { computeImageFingerprints, getJson, http, pool } from "./util";
+import { computeImageFingerprints, extractPersonNamesFromDisplay, getJson, http, pool } from "./util";
 
 const HOST_RE = /^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}$/i;
 
@@ -857,13 +857,64 @@ const githubPatch: ModuleDef = {
   async run(ctx) {
     const u = ctx.entity.value.replace(/^@/, "");
     const h = ghHeaders(ctx.keys);
-    const repos = await getJson<{ name: string; fork: boolean; pushed_at: string }[]>(`https://api.github.com/users/${encodeURIComponent(u)}/repos?sort=pushed&per_page=8&type=owner`, { trusted: true, timeout: 12000, signal: ctx.signal, headers: h });
-    if (repos.status === 404) return fail("حساب GitHub غير موجود");
-    if (!Array.isArray(repos.data)) return fail(`GitHub API ${repos.status} — حدّ طلبات مؤقت`);
+    const repos = await getJson<{ name: string; fork: boolean; pushed_at: string }[]>(
+      `https://api.github.com/users/${encodeURIComponent(u)}/repos?sort=pushed&per_page=8&type=owner`,
+      { trusted: true, timeout: 12000, signal: ctx.signal, headers: h },
+    ).catch(() => null);
+    if (repos?.status === 404) return fail("حساب GitHub غير موجود");
+
     const shas: { repo: string; sha: string }[] = [];
-    for (const r of repos.data.filter((x) => !x.fork).slice(0, 5)) {
-      const c = await getJson<{ sha: string }[]>(`https://api.github.com/repos/${encodeURIComponent(u)}/${encodeURIComponent(r.name)}/commits?per_page=4&author=${encodeURIComponent(u)}`, { trusted: true, timeout: 12000, signal: ctx.signal, headers: h }).catch(() => null);
-      for (const s of Array.isArray(c?.data) ? c.data : []) shas.push({ repo: r.name, sha: s.sha });
+    if (Array.isArray(repos?.data) && repos.data.length) {
+      for (const r of repos.data.filter((x) => !x.fork).slice(0, 5)) {
+        const c = await getJson<{ sha: string }[]>(
+          `https://api.github.com/repos/${encodeURIComponent(u)}/${encodeURIComponent(r.name)}/commits?per_page=4&author=${encodeURIComponent(u)}`,
+          { trusted: true, timeout: 12000, signal: ctx.signal, headers: h },
+        ).catch(() => null);
+        for (const s of Array.isArray(c?.data) ? c.data : []) shas.push({ repo: r.name, sha: s.sha });
+      }
+    }
+    // مسار بديل بلا حصة API: عند استنفاد حد GitHub API (403/429) نقرأ المستودعات وسجل الالتزامات من HTML مباشرةً
+    if (!shas.length) {
+      const repoHtml = await http(`https://github.com/${encodeURIComponent(u)}?tab=repositories&type=source`, {
+        trusted: true,
+        timeout: 12000,
+        signal: ctx.signal,
+        maxBytes: 450_000,
+      }).catch(() => null);
+      if (repoHtml?.status === 404) return fail("حساب GitHub غير موجود");
+      if (repoHtml?.ok) {
+        const escU = u.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const repoNames = [
+          ...new Set(
+            [...repoHtml.text.matchAll(new RegExp(`href="/${escU}/([^/"?#]+)"[^>]*itemprop="name codeRepository"`, "gi"))].map((m) => m[1]),
+          ),
+        ].slice(0, 6);
+        await pool(repoNames, 3, async (rName) => {
+          const cmHtml = await http(`https://github.com/${encodeURIComponent(u)}/${encodeURIComponent(rName)}/commits?author=${encodeURIComponent(u)}`, {
+            trusted: true,
+            timeout: 11000,
+            signal: ctx.signal,
+            maxBytes: 350_000,
+          }).catch(() => null);
+          const pageText = cmHtml?.ok ? cmHtml.text : "";
+          const escRepo = `${u}/${rName}`.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          let foundShas = [...new Set([...pageText.matchAll(new RegExp(`/${escRepo}/commit/([0-9a-f]{40})`, "gi"))].map((m) => m[1]))].slice(0, 3);
+          if (!foundShas.length) {
+            const cmAll = await http(`https://github.com/${encodeURIComponent(u)}/${encodeURIComponent(rName)}/commits`, {
+              trusted: true,
+              timeout: 11000,
+              signal: ctx.signal,
+              maxBytes: 350_000,
+            }).catch(() => null);
+            if (cmAll?.ok) {
+              foundShas = [...new Set([...cmAll.text.matchAll(new RegExp(`/${escRepo}/commit/([0-9a-f]{40})`, "gi"))].map((m) => m[1]))].slice(0, 3);
+            }
+          }
+          for (const sha of foundShas) shas.push({ repo: rName, sha });
+        });
+      } else if (!Array.isArray(repos?.data)) {
+        return fail(`GitHub API ${repos?.status ?? "—"} — حدّ طلبات مؤقت`);
+      }
     }
     const authors = new Map<string, { name: string; email: string; count: number }>();
     const tz: Record<string, number> = {};
@@ -904,21 +955,35 @@ const githubPatch: ModuleDef = {
     const owned = (a: { name: string; email: string; count: number }) => {
       const local = norm(a.email.split("@")[0].replace(/^\d+\+/, ""));
       const nm = norm(a.name);
-      if (login.length >= 3 && (local.includes(login) || login.includes(local) && local.length >= 4)) return "المعرّف في البريد";
+      if (login.length >= 3 && (local.includes(login) || (login.includes(local) && local.length >= 4))) return "المعرّف في البريد";
       if (nm && (nm === login || (display && (nm === display || display.includes(nm) || nm.includes(display))))) return "اسم المؤلف = اسم الحساب";
-      if (a === list[0] && a.count >= 2 && a.count / total >= 0.6) return "المؤلف المهيمن";
+      if (a === list[0] && a.count / total >= 0.6 && (a.count >= 2 || list.length === 1)) return "المؤلف المهيمن في مستودعاته";
       return null;
     };
     const foreign: { name: string; email: string; count: number }[] = [];
     for (const a of list) {
+      for (const cleanNm of extractPersonNamesFromDisplay(a.name, u).names) {
+        cands.push({ type: "name", value: cleanNm, relation: `اسم المؤلف في سجل Git (${a.count} commit)`, confidence: 82, origin: "self", corroborated: true });
+      }
+      const trimAuthor = a.name.trim();
+      if (/^[A-Za-z0-9_.-]{3,32}$/.test(trimAuthor) && trimAuthor.toLowerCase() !== u.toLowerCase()) {
+        cands.push({ type: "username", value: trimAuthor, relation: `معرّف بديل لمؤلف التزامات المستودع في .patch (${a.count} commit)`, confidence: 84, origin: "self", corroborated: true });
+      }
       const noreply = /users\.noreply\.github\.com$/i.test(a.email);
-      if (noreply || !/@/.test(a.email)) continue;
+      if (noreply) {
+        const nrHandle = a.email.replace(/^\d+\+/, "").split("@")[0].trim();
+        if (nrHandle.length >= 3 && nrHandle.toLowerCase() !== u.toLowerCase()) {
+          cands.push({ type: "username", value: nrHandle, relation: `معرّف GitHub سابق في بريد noreply (${a.count} commit)`, confidence: 86, origin: "self", corroborated: true });
+        }
+        continue;
+      }
+      if (!/@/.test(a.email)) continue;
       const why = owned(a);
       if (!why) {
         foreign.push(a);
         continue;
       }
-      cands.push({ type: "email", value: a.email, label: a.name, relation: `بريد صاحب الحساب في commits (${a.count}) — ${why}`, confidence: a.count >= 2 ? 82 : 72, origin: "self", data: { via: "github_patch", commits: a.count, ownership: why } });
+      cands.push({ type: "email", value: a.email, label: a.name, relation: `بريد صاحب الحساب في commits (${a.count}) — ${why}`, confidence: a.count >= 2 ? 88 : 82, origin: "self", corroborated: true, data: { via: "github_patch", commits: a.count, ownership: why } });
     }
     const likelyTz = Object.entries(tz).sort((a, b) => b[1] - a[1])[0]?.[0] ?? null;
     return ok(

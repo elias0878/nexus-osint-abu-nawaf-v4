@@ -13,7 +13,7 @@ import { ACCOUNT_TYPES, ENTITY_TYPES, TYPE_COLORS, TYPE_ICONS, TYPE_LABELS, enti
 import { DEFAULT_VERIFIED_THRESHOLD, isLiveStatus, isVerifiedEntity, type EntityDTO, type InvestigationDetail, type ResultDTO } from "@/lib/types";
 import Graph from "@/components/Graph";
 import { AliasesPanel, ArchivePanel, ConnectionsPanel } from "@/components/IntelPanels";
-import type { AliasRow, ArchiveProfileRow, ConnectionItem, ConnectionsSummary } from "@/lib/intel-types";
+import type { AliasRow, ArchiveProfileRow, BreachIntelItem, ConnectionItem, ConnectionsSummary, EmailIntelItem, ExtractedIntelSummary } from "@/lib/intel-types";
 import RunModal from "@/components/RunModal";
 import ReportBuilder from "@/components/ReportBuilder";
 import { categoryOf, type ReportCategory } from "@/lib/report-spec";
@@ -21,6 +21,7 @@ import { ContentFeed } from "@/components/ContentFeed";
 import WebSearchView from "@/components/WebSearchView";
 import { EvidenceBox, ReverseImageView, TextIntelView } from "@/components/IntelViews";
 import { ConnectionsTable, type ConnAction } from "@/components/ConnectionsTable";
+import { FaceModal } from "@/components/FaceModal";
 import { Card, Modal, ConfirmTyped, askConfirm, CopyButton, Help, JsonBlock, RelBadge, StatusBadge, StatusHelpLine, fmtNum, relBand } from "@/components/ui";
 
 type Tab = "summary" | "connections" | "graph" | "entities" | "results" | "media" | "logs" | "health" | "settings" | "timeline";
@@ -66,6 +67,9 @@ interface SummaryT {
   connections?: ConnectionsSummary;
   aliases?: AliasRow[];
   archive?: ArchiveProfileRow[];
+  emailIntel?: EmailIntelItem[];
+  breachIntel?: BreachIntelItem[];
+  extractedIntel?: ExtractedIntelSummary;
 }
 
 const rel = (e: EntityDTO) => Number(e.data?.relevance ?? e.confidence);
@@ -273,6 +277,7 @@ export default function InvestigationPage() {
   const [pirOpen, setPirOpen] = useState(false);
   const [delOpen, setDelOpen] = useState(false);
   const [delBranch, setDelBranch] = useState<number[] | null>(null);
+  const [faceModalUrl, setFaceModalUrl] = useState<string | null>(null);
   const [addPrev, setAddPrev] = useState<{ rows: AddPreviewRow[]; groups: Record<string, number> } | null>(null);
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -312,7 +317,22 @@ export default function InvestigationPage() {
   const live = isLiveStatus(inv?.status) || inv?.status === "paused";
   useEffect(() => {
     const t0 = setTimeout(() => void load(true), 0);
-    const t = setInterval(() => void load(false), live ? 2500 : 14000);
+    const t = setInterval(() => void load(false), live ? 3500 : 16000);
+    let es: EventSource | null = null;
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    if (live && typeof EventSource !== "undefined") {
+      try {
+        es = new EventSource(`/api/investigations/${id}/stream`);
+        const onPush = () => {
+          if (debounceTimer) clearTimeout(debounceTimer);
+          debounceTimer = setTimeout(() => void load(false), 320);
+        };
+        es.addEventListener("update", onPush);
+        es.addEventListener("done", () => void load(true));
+      } catch {
+        /* fallback to interval */
+      }
+    }
     const onVis = () => {
       if (!document.hidden) void load(false);
     };
@@ -320,9 +340,11 @@ export default function InvestigationPage() {
     return () => {
       clearTimeout(t0);
       clearInterval(t);
+      if (debounceTimer) clearTimeout(debounceTimer);
+      es?.close();
       document.removeEventListener("visibilitychange", onVis);
     };
-  }, [load, live]);
+  }, [id, load, live]);
 
   const entities = useMemo(() => data?.entities ?? [], [data]);
   const visible = useMemo(() => entities.filter((e) => !e.ignored), [entities]);
@@ -432,6 +454,23 @@ export default function InvestigationPage() {
     setSelected((p) => (multi ? (p.includes(eid) ? p.filter((x) => x !== eid) : [...p, eid]) : p.length === 1 && p[0] === eid ? [] : [eid]));
   const toggleSel = (eid: number) => setSelected((p) => (p.includes(eid) ? p.filter((x) => x !== eid) : [...p, eid]));
 
+  const searchBlobMap = useMemo(() => {
+    const m = new Map<number, string>();
+    for (const e of entities) {
+      const d = e.data ?? {};
+      const parts = [
+        e.value,
+        e.label ?? "",
+        typeof d.name === "string" ? d.name : "",
+        typeof d.bio === "string" ? d.bio : "",
+        typeof d.platform === "string" ? d.platform : "",
+        typeof d.location === "string" ? d.location : "",
+      ];
+      m.set(e.id, parts.join(" ").toLowerCase());
+    }
+    return m;
+  }, [entities]);
+
   const filtered = useMemo(() => {
     const ql = q.trim().toLowerCase();
     return (showIgnored ? entities : visible)
@@ -441,10 +480,10 @@ export default function InvestigationPage() {
           (statusF === "all" || e.status === statusF) &&
           (!onlyConfirmed || isEntityConfirmed(e)) &&
           rel(e) >= minRel &&
-          (!ql || e.value.toLowerCase().includes(ql) || (e.label ?? "").toLowerCase().includes(ql) || JSON.stringify(e.data).toLowerCase().includes(ql)),
+          (!ql || (searchBlobMap.get(e.id) ?? "").includes(ql)),
       )
       .sort((a, b) => Number(isEntityConfirmed(b)) - Number(isEntityConfirmed(a)) || rel(b) - rel(a) || a.id - b.id);
-  }, [entities, visible, typeF, statusF, onlyConfirmed, q, minRel, showIgnored, isEntityConfirmed]);
+  }, [entities, visible, typeF, statusF, onlyConfirmed, q, minRel, showIgnored, isEntityConfirmed, searchBlobMap]);
 
   const typeCounts = useMemo(() => {
     const m: Record<string, number> = {};
@@ -903,10 +942,35 @@ export default function InvestigationPage() {
                           </div>
                         ) : null;
                       })}
+                      {(summary.extractedIntel?.kunyas?.length ?? 0) > 0 && (
+                        <div>
+                          <div className="text-[11px] text-slate-500">🏷 الكُنى والألقاب</div>
+                          <div className="flex flex-wrap gap-1">
+                            {summary.extractedIntel!.kunyas.map((k) => (
+                              <span key={k} className="inline-flex items-center gap-1 rounded-md border border-cyan-500/40 bg-cyan-950/30 px-2 py-0.5 text-xs text-cyan-200">
+                                {k}
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                      {(summary.extractedIntel?.roles?.length ?? 0) > 0 && (
+                        <div>
+                          <div className="text-[11px] text-slate-500">💼 الصفة/التخصص المعلن</div>
+                          <div className="flex flex-wrap gap-1">
+                            {summary.extractedIntel!.roles.map((rl) => (
+                              <span key={rl} className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-900 px-2 py-0.5 text-xs text-slate-300">
+                                {rl}
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      )}
                       {!summary.target.names.length &&
                         !summary.target.emails.length &&
                         !summary.target.locations.length &&
                         !summary.target.phones.length &&
+                        !(summary.extractedIntel?.kunyas?.length ?? 0) &&
                         !(summary.target.cryptos?.length ?? 0) && <div className="text-xs text-slate-500">لا سمات هوية شخصية مؤكّدة بعد.</div>}
                     </Card>
                     <Card title="📊 جودة الأدلة وعزل الضجيج">
@@ -934,6 +998,282 @@ export default function InvestigationPage() {
                       )}
                     </Card>
                   </div>
+
+                  {((summary.emailIntel?.length ?? 0) > 0 || (summary.breachIntel?.length ?? 0) > 0) && (
+                    <div className="grid gap-3 md:grid-cols-2">
+                      <Card
+                        title={`✉ استخبارات البريد الإلكتروني والمنصات المسجّل بها (${summary.emailIntel?.length ?? 0})`}
+                        hint="فحص مباشر للقراءة فقط (Holehe 22+ خدمة · Gravatar · التزامات GitHub · مفاتيح PGP)"
+                      >
+                        {!(summary.emailIntel?.length ?? 0) ? (
+                          <div className="text-xs text-slate-500">لم يُكتشف بريد إلكتروني مرتبط بالهدف بعد.</div>
+                        ) : (
+                          <div className="space-y-3">
+                            {summary.emailIntel!.map((em) => (
+                              <div
+                                key={em.email}
+                                onClick={() => setSelected([em.entityId])}
+                                className="cursor-pointer rounded-xl border border-slate-800 bg-slate-950/75 p-2.5 hover:border-cyan-500/40"
+                              >
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <span className="mono text-xs font-bold text-cyan-300" dir="ltr">
+                                    ✉ {em.email}
+                                  </span>
+                                  <div className="flex items-center gap-1.5 text-[10px]">
+                                    {em.provider && <span className="rounded bg-slate-800 px-1.5 py-0.5 text-slate-300">{em.provider}</span>}
+                                    {em.checkedSites > 0 && <span className="text-slate-400">فُحص {em.checkedSites} موقعاً</span>}
+                                    <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-bold text-emerald-300">
+                                      {em.registeredSites.length} مسجّل
+                                    </span>
+                                  </div>
+                                </div>
+                                {em.gravatar?.exists && (
+                                  <div className="mt-2 flex items-center gap-2 rounded-lg border border-slate-800/80 bg-slate-900/60 p-1.5 text-[11px]">
+                                    {em.gravatar.avatar && (
+                                      // eslint-disable-next-line @next/next/no-img-element
+                                      <img src={em.gravatar.avatar} alt="" className="h-8 w-8 rounded-full object-cover" />
+                                    )}
+                                    <div className="min-w-0 flex-1">
+                                      <div className="font-semibold text-slate-200">
+                                        Gravatar: {em.gravatar.displayName || em.gravatar.username || "ملف نشط"}
+                                      </div>
+                                      {em.gravatar.bio && <div className="truncate text-[10px] text-slate-400">{em.gravatar.bio}</div>}
+                                    </div>
+                                  </div>
+                                )}
+                                {em.registeredSites.length > 0 ? (
+                                  <div className="mt-2 flex flex-wrap gap-1.5">
+                                    {em.registeredSites.map((rs) => (
+                                      <span
+                                        key={rs.site}
+                                        className="inline-flex items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-950/25 px-2 py-0.5 text-[11px] text-emerald-200"
+                                        title={[rs.category, rs.note, rs.displayName].filter(Boolean).join(" · ")}
+                                      >
+                                        <span>✓ {rs.site}</span>
+                                        {rs.username && (
+                                          <span className="mono text-[10px] text-cyan-300" dir="ltr">
+                                            @{rs.username}
+                                          </span>
+                                        )}
+                                        {rs.url && (
+                                          <a
+                                            href={rs.url}
+                                            target="_blank"
+                                            rel="noreferrer noopener"
+                                            onClick={(ev) => ev.stopPropagation()}
+                                            className="text-[10px] text-cyan-300 underline hover:text-cyan-200"
+                                          >
+                                            ↗
+                                          </a>
+                                        )}
+                                      </span>
+                                    ))}
+                                  </div>
+                                ) : (
+                                  <div className="mt-1.5 text-[11px] text-slate-500">لم يثبت تسجيل هذا البريد في المنصات المفحوصة مباشرةً.</div>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </Card>
+
+                      <Card
+                        title={`🚨 التسريبات وقواعد البيانات المخترقة و Infostealers (${summary.breachIntel?.length ?? 0})`}
+                        hint="HudsonRock Cavalier · LeakCheck Public · XposedOrNot · GitHub Gists"
+                      >
+                        {!(summary.breachIntel?.length ?? 0) ? (
+                          <div className="rounded-xl border border-emerald-500/25 bg-emerald-950/15 p-3 text-xs text-emerald-300">
+                            ✓ لم يُرصد أي تسريب عام أو إصابة ببرمجيات سارقة (Infostealers) للإيميلات والمعرّفات المفحوصة في قواعد HudsonRock وLeakCheck وXposedOrNot.
+                          </div>
+                        ) : (
+                          <div className="space-y-2.5">
+                            {summary.breachIntel!.map((b) => (
+                              <div
+                                key={`${b.targetType}:${b.target}`}
+                                onClick={() => setSelected([b.entityId])}
+                                className={`cursor-pointer rounded-xl border p-2.5 text-xs ${
+                                  b.infostealerCompromised
+                                    ? "border-rose-500/50 bg-rose-950/20 hover:border-rose-400"
+                                    : "border-amber-500/40 bg-amber-950/15 hover:border-amber-400"
+                                }`}
+                              >
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <span className="mono font-bold text-slate-100" dir="ltr">
+                                    {b.target}
+                                  </span>
+                                  <div className="flex flex-wrap gap-1 text-[10px]">
+                                    {b.infostealerCompromised && (
+                                      <span className="rounded bg-rose-500/25 px-1.5 py-0.5 font-bold text-rose-200">
+                                        🦠 جهاز مصاب بـ Infostealer ({b.stealerRecords || 1})
+                                      </span>
+                                    )}
+                                    {b.leakcheckCount > 0 && (
+                                      <span className="rounded bg-amber-500/20 px-1.5 py-0.5 font-bold text-amber-200">
+                                        🔓 LeakCheck: {b.leakcheckCount} سجل
+                                      </span>
+                                    )}
+                                    {b.xonBreaches.length > 0 && (
+                                      <span className="rounded bg-amber-500/20 px-1.5 py-0.5 font-bold text-amber-200">
+                                        🗄 {b.xonBreaches.length} تسريب
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+
+                                {b.infostealerCompromised && (
+                                  <div className="mt-2 space-y-1 rounded-lg border border-rose-500/25 bg-slate-950/70 p-2 text-[11px]">
+                                    <div className="text-rose-200">
+                                      خدمات المستخدم المسروقة من الجهاز: <b className="mono">{b.totalUserServices}</b>
+                                      {b.totalCorporateServices > 0 ? ` · خدمات مؤسسية: ${b.totalCorporateServices}` : ""}
+                                    </div>
+                                    {b.stealerSamples.slice(0, 3).map((sm, idx) => (
+                                      <div key={idx} className="border-t border-slate-800/80 pt-1 text-[10px] text-slate-300">
+                                        <div>
+                                          📅 تاريخ الاختراق: <span className="mono text-rose-300">{sm.date?.slice(0, 10) || "غير محدد"}</span>
+                                          {sm.os ? ` · 🖥 ${sm.os}` : ""}
+                                          {sm.ip ? ` · 🌐 IP: ${sm.ip}` : ""}
+                                        </div>
+                                        {(sm.topPasswords?.length ?? 0) > 0 && (
+                                          <div className="mt-0.5">
+                                            🔑 كلمات مرور مقنّعة:{" "}
+                                            <span className="mono text-amber-200" dir="ltr">
+                                              {sm.topPasswords!.slice(0, 5).join(" · ")}
+                                            </span>
+                                          </div>
+                                        )}
+                                        {(sm.topLogins?.length ?? 0) > 0 && (
+                                          <div className="mt-0.5">
+                                            👤 معرّفات دخول مسجّلة:{" "}
+                                            <span className="mono text-cyan-200" dir="ltr">
+                                              {sm.topLogins!.slice(0, 5).join(" · ")}
+                                            </span>
+                                          </div>
+                                        )}
+                                      </div>
+                                    ))}
+                                  </div>
+                                )}
+
+                                {b.leakcheckCount > 0 && (
+                                  <div className="mt-1.5 text-[11px] text-slate-300">
+                                    <span className="text-amber-300">الحقول المسرّبة:</span>{" "}
+                                    <span className="mono text-[10px]" dir="ltr">
+                                      {b.leakcheckFields.join(", ") || "email/password"}
+                                    </span>
+                                    {b.leakcheckSources.length > 0 && (
+                                      <span className="text-slate-400">
+                                        {" "}
+                                        · المصادر: {b.leakcheckSources.map((s) => `${s.name ?? "Stealer/Breach"}${s.date ? ` (${s.date})` : ""}`).join("، ")}
+                                      </span>
+                                    )}
+                                  </div>
+                                )}
+
+                                {b.xonBreaches.length > 0 && (
+                                  <div className="mt-1.5 flex flex-wrap gap-1">
+                                    {b.xonBreaches.slice(0, 12).map((xb) => (
+                                      <span
+                                        key={xb.name}
+                                        className="rounded border border-amber-500/30 bg-slate-950 px-1.5 py-0.5 text-[10px] text-amber-200"
+                                        title={xb.dataClasses?.join("، ")}
+                                      >
+                                        {xb.name} {xb.date ? `(${xb.date})` : ""}
+                                      </span>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </Card>
+                    </div>
+                  )}
+
+                  {((summary.extractedIntel?.gitAuthors?.length ?? 0) > 0 ||
+                    (summary.extractedIntel?.facts?.length ?? 0) > 0 ||
+                    (summary.extractedIntel?.recentPosts?.length ?? 0) > 0) && (
+                    <Card
+                      title="📑 استخبارات الحسابات والمنشورات وسجل التزامات البرمجة (Git / Posts)"
+                      hint="إيميلات وأسماء مستخرجة من ملفات .patch، وحقائق سلوكية، وعينات من المنشورات والتغريدات المرصودة"
+                    >
+                      <div className="space-y-3">
+                        {(summary.extractedIntel?.gitAuthors?.length ?? 0) > 0 && (
+                          <div>
+                            <div className="mb-1 text-[11px] font-bold text-cyan-300">💻 البريد والأسماء المستخرجة من التزامات Git (.patch):</div>
+                            <div className="flex flex-wrap gap-1.5">
+                              {summary.extractedIntel!.gitAuthors.map((ga) => (
+                                <span
+                                  key={`${ga.user}:${ga.email}`}
+                                  className="mono inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/35 bg-cyan-950/20 px-2.5 py-1 text-[11px] text-cyan-100"
+                                  dir="ltr"
+                                >
+                                  <b>@{ga.user}</b> → <span className="text-emerald-300">{ga.email}</span>
+                                  {ga.name && <span className="text-slate-400">({ga.name})</span>}
+                                  <span className="rounded bg-slate-800 px-1 text-[10px] text-slate-300">{ga.commits}×</span>
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                        {(summary.extractedIntel?.facts?.length ?? 0) > 0 && (
+                          <div>
+                            <div className="mb-1 text-[11px] font-bold text-slate-300">🔍 حقائق ومؤشرات مستخرجة من النصوص والسِّيَر:</div>
+                            <div className="flex flex-wrap gap-1.5">
+                              {summary.extractedIntel!.facts.slice(0, 18).map((fc, idx) => (
+                                <span
+                                  key={`${fc.kind}:${fc.value}:${idx}`}
+                                  className="rounded-md border border-slate-700 bg-slate-950 px-2 py-0.5 text-[11px] text-slate-200"
+                                  title={fc.quote || fc.source}
+                                >
+                                  <span className="text-slate-400">{fc.label || fc.kind}:</span> {fc.value}
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                        {(summary.extractedIntel?.recentPosts?.length ?? 0) > 0 && (
+                          <div>
+                            <div className="mb-1.5 text-[11px] font-bold text-slate-300">
+                              🗣 أحدث المنشورات والتغريدات المرصودة ({summary.extractedIntel!.recentPosts.length}):
+                            </div>
+                            <div className="grid gap-2 md:grid-cols-2">
+                              {summary.extractedIntel!.recentPosts.slice(0, 10).map((p, idx) => (
+                                <div key={idx} className="rounded-lg border border-slate-800 bg-slate-950/70 p-2 text-xs">
+                                  <div className="flex items-center justify-between gap-2 text-[10px] text-slate-400">
+                                    <span>
+                                      <b className="text-cyan-300">{p.platform}</b> · <span className="mono" dir="ltr">@{p.handle}</span>
+                                    </span>
+                                    <span className="flex items-center gap-2">
+                                      {p.at && <span>{p.at.slice(0, 10)}</span>}
+                                      {p.url && (
+                                        <a href={p.url} target="_blank" rel="noreferrer noopener" className="text-cyan-300 hover:underline">
+                                          المصدر ↗
+                                        </a>
+                                      )}
+                                    </span>
+                                  </div>
+                                  <div className="mt-1 line-clamp-3 leading-relaxed text-slate-200" dir="auto">
+                                    {p.text}
+                                  </div>
+                                  {(p.likes != null || p.replies != null || p.views != null) && (
+                                    <div className="mt-1 flex gap-3 text-[10px] text-slate-500">
+                                      {p.likes != null && <span>♥ {fmtNum(p.likes)}</span>}
+                                      {p.replies != null && <span>💬 {fmtNum(p.replies)}</span>}
+                                      {p.views != null && <span>👁 {fmtNum(p.views)}</span>}
+                                    </div>
+                                  )}
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    </Card>
+                  )}
 
                   {(liveAdmiralty.total > 0 || (intelV3?.shared_tracker_clusters?.length ?? 0) > 0 || (intelV3?.negative_findings?.length ?? 0) > 0) && (
                     <div className="grid gap-3 md:grid-cols-2">
@@ -1585,6 +1925,14 @@ export default function InvestigationPage() {
               <button onClick={() => setShowRun(true)} className="rounded bg-cyan-500/20 px-2 py-1 text-cyan-300 hover:bg-cyan-500/30">
                 ⚙ تشغيل مهمة
               </button>
+              {(one.type === "image" || typeof one.data.avatar === "string") && (
+                <button
+                  onClick={() => setFaceModalUrl(one.type === "image" ? one.value : String(one.data.avatar))}
+                  className="rounded border border-emerald-500/50 bg-emerald-500/15 px-2 py-1 font-bold text-emerald-300 hover:bg-emerald-500/25"
+                >
+                  🧑 بصمة الوجه 128D
+                </button>
+              )}
               {one.type === "image" && (
                 <>
                   <button onClick={() => findSimilarImages(one.value)} className="rounded border border-slate-700 px-2 py-1 hover:border-emerald-500">
@@ -1710,6 +2058,7 @@ export default function InvestigationPage() {
           onClose={() => setShowRun(false)}
         />
       )}
+      {faceModalUrl && <FaceModal imageUrl={faceModalUrl} investigationId={id} onClose={() => setFaceModalUrl(null)} />}
 
       {prov && (
         <div className="fixed inset-0 z-50 grid place-items-center bg-black/70 p-4" onClick={() => setProv(null)}>

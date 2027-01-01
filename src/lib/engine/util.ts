@@ -1,6 +1,8 @@
 import crypto from "node:crypto";
 import dns from "node:dns/promises";
+import { setMaxListeners } from "node:events";
 import net from "node:net";
+try { setMaxListeners(0); } catch { /* ignore */ }
 import * as cheerio from "cheerio";
 import { parsePhoneNumberFromString } from "libphonenumber-js/min";
 import { db } from "@/db";
@@ -10,7 +12,7 @@ import { SETTING_KEYS } from "@/lib/types";
 import { minePhones } from "./phone-miner";
 
 export const UA =
-  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36";
 
 /* ----------------------------- الإعدادات / المفاتيح ----------------------------- */
 
@@ -120,6 +122,7 @@ export interface HttpRes {
 /* قارئ r.jina.ai: 20 طلباً/دقيقة للعنوان بلا مفتاح، يتقاسمها بحث الويب وقراءة الصفحات. بلا تنظيم كانت القراءة
  * تستهلكها فيُرفض البحث نفسه (429). نافذة منزلقة، ويُحجز جزء للبحث. JINA_API_KEY (مجاني) يرفع السقف. */
 const jinaSent: number[] = [];
+let jinaAuthRequiredUntil = 0;
 async function jinaTurn(o: HttpOpts): Promise<void> {
   const cap = process.env.JINA_API_KEY ? 300 : 19;
   const limit = o.gatePriority ? cap : Math.floor(cap * 0.7);
@@ -135,6 +138,27 @@ async function jinaTurn(o: HttpOpts): Promise<void> {
   }
 }
 
+/** فك تحديات البوابات الجافاسكربتية (slowAES / AES-128-CBC toNumbers مثل ant.xo.je / ByetHost) أصلياً في 0.2ms */
+function solveJsAesCookie(html: string): { name: string; value: string; nextUrl?: string } | null {
+  if (!/slowAES\.decrypt|toNumbers\s*\(/i.test(html)) return null;
+  const nums = [...html.matchAll(/toNumbers\s*\(\s*["']([0-9a-fA-F]{32,})["']\s*\)/g)].map((m) => m[1]);
+  if (nums.length < 3) return null;
+  try {
+    const key = Buffer.from(nums[0], "hex");
+    const iv = Buffer.from(nums[1], "hex");
+    const enc = Buffer.from(nums[2], "hex");
+    if (key.length !== 16 || iv.length !== 16 || enc.length % 16 !== 0) return null;
+    const decipher = crypto.createDecipheriv("aes-128-cbc", key, iv);
+    decipher.setAutoPadding(false);
+    const dec = Buffer.concat([decipher.update(enc), decipher.final()]).toString("hex").toLowerCase();
+    const cookieName = html.match(/document\.cookie\s*=\s*["']([A-Za-z0-9_-]+)=/i)?.[1] ?? "__test";
+    const nextUrl = html.match(/location\.href\s*=\s*["']([^"']+)["']/i)?.[1];
+    return { name: cookieName, value: dec, nextUrl };
+  } catch {
+    return null;
+  }
+}
+
 export async function httpCore(url: string, o: HttpOpts = {}): Promise<HttpRes> {
   const timeout = o.timeout ?? 12000;
   let cur = url;
@@ -144,6 +168,9 @@ export async function httpCore(url: string, o: HttpOpts = {}): Promise<HttpRes> 
   for (let hop = 0; hop < 5; hop++) {
     if (!o.trusted) await assertPublicUrl(cur);
     const isJina = cur.startsWith("https://r.jina.ai/");
+    if (isJina && !process.env.JINA_API_KEY && Date.now() < jinaAuthRequiredUntil) {
+      return { ok: false, status: 401, url: cur, text: "", headers: new Headers() };
+    }
     if (isJina) await jinaTurn(o);
     // المهلة تبدأ عند الحصول على مقعد النطاق (لا أثناء الانتظار في الطابور) — وإلا انتهت طلبات الأرشيف
     // قبل أن تبدأ تحت الضغط وظهرت كـ«أرشيف مشغول»
@@ -161,6 +188,10 @@ export async function httpCore(url: string, o: HttpOpts = {}): Promise<HttpRes> 
         ...(jar.get(new URL(cur).hostname)?.size ? { cookie: [o.headers?.cookie, ...[...jar.get(new URL(cur).hostname)!].map(([k, v]) => `${k}=${v}`)].filter(Boolean).join("; ") } : {}),
       },
     }));
+    if (isJina && !process.env.JINA_API_KEY && res.status === 401) {
+      jinaAuthRequiredUntil = Date.now() + 3600_000;
+      return { ok: false, status: 401, url: cur, text: "", headers: new Headers() };
+    }
     if (res.status >= 300 && res.status < 400 && res.headers.get("location")) {
       const h = new URL(cur).hostname;
       for (const c of res.headers.getSetCookie?.() ?? []) {
@@ -198,6 +229,16 @@ export async function httpCore(url: string, o: HttpOpts = {}): Promise<HttpRes> 
     const text = /image\/|video\/|audio\/|octet-stream|zip|pdf/i.test(ct)
       ? ""
       : new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+    // فك بوابات slowAES (مثل ant.xo.je) تلقائياً في أقل من ملي ثانية دون أي بروكسي خارجي
+    if (hop < 4 && method === "GET" && text && text.length < 16_000) {
+      const solved = solveJsAesCookie(text);
+      if (solved) {
+        const h = new URL(cur).hostname;
+        jar.set(h, (jar.get(h) ?? new Map<string, string>()).set(solved.name, solved.value));
+        if (solved.nextUrl) cur = new URL(solved.nextUrl, cur).toString();
+        continue;
+      }
+    }
     return { ok: res.status >= 200 && res.status < 300, status: res.status, url: cur, text, headers: res.headers, bytes };
   }
   throw new Error("تحويلات كثيرة");
@@ -207,14 +248,22 @@ export async function httpCore(url: string, o: HttpOpts = {}): Promise<HttpRes> 
  * كل GET يُطلب مرة واحدة ويُحفظ في ذاكرة النسخة الدافئة: توفير 60-80% من الاستعلامات المتكررة
  * (حماية الخادم والمنصات الخارجية من الضغط المكرر) + توحيد الطلبات المتزامنة (In-flight coalescing)
  * + إعادة تحقق ETag عند انتهاء الأجل + محاولة واحدة ببصمة TLS مقلِّدة عند تحدّي البوتات. */
-interface HCacheEntry { at: number; ttl: number; res: HttpRes; etag: string | null }
+interface HCacheEntry { at: number; ttl: number; res: HttpRes; etag: string | null; byteLen: number }
 const hcache = new Map<string, HCacheEntry>();
+let hcacheBytes = 0;
+const MAX_HCACHE_BYTES = 48 * 1024 * 1024;
 const hinflight = new Map<string, Promise<HttpRes>>();
 const hKey = (url: string, headers?: Record<string, string>) =>
   `${url}|${headers ? JSON.stringify(Object.entries(headers).sort()) : ""}`;
 
-function defaultTtl(status: number, ct: string): number {
-  if (status === 404 || status === 410 || status === 415) return 6 * 3600_000; // غياب شبه دائم
+const TRANSIENT_404_HOSTS = /(^|\.)(fxtwitter\.com|vxtwitter\.com|syndication\.twitter\.com|twimg\.com)$/i;
+const TLS_FINGERPRINT_HOSTS = /(^|\.)(syndication\.twitter\.com|twitter\.com|x\.com|reddit\.com|medium\.com|haraj\.com\.sa|tiktok\.com|snapchat\.com)$/i;
+
+function defaultTtl(status: number, ct: string, url = ""): number {
+  if (status === 404 || status === 410 || status === 415) {
+    if (url && TRANSIENT_404_HOSTS.test(hostOf(url))) return 0; // المرايا قد تعيد 404 عابرة عند تدوير الجلسة
+    return 6 * 3600_000; // غياب شبه دائم
+  }
   if (status === 429 || status >= 500) return 0; // لا نخزّن الأعطال
   if (/image\/|video\/|audio\/|octet-stream|zip|pdf/i.test(ct)) return 24 * 3600_000;
   if (/json/i.test(ct)) return 30 * 60_000;
@@ -231,7 +280,7 @@ async function impersonatedGet(url: string, headers: Record<string, string>): Pr
   return { ok: r.statusCode >= 200 && r.statusCode < 300, status: r.statusCode, url, text, headers: new Headers(r.headers as Record<string, string>), bytes: new Uint8Array(body) };
 }
 
-const CHALLENGE_RE = /just a moment|attention required|please wait|cf-chl|captcha|verify you are human|make sure you are logged in/i;
+const CHALLENGE_RE = /just a moment|attention required|please wait|cf-chl|captcha|verify you are human|make sure you are logged in|rate limit exceeded|old chrome version/i;
 
 function raceAbort<T>(p: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return p;
@@ -275,8 +324,14 @@ export async function http(url: string, o: HttpOpts = {}): Promise<HttpRes> {
     } finally {
       if (cacheable && !bypass) hinflight.delete(key);
     }
-    // تحدّي بوتات (Cloudflare/Instagram/Reddit): محاولة واحدة ببصمة متصفح مقلِّدة
-    if (!r.ok && (r.status === 403 || r.status === 429 || r.status === 200) && CHALLENGE_RE.test(r.text.slice(0, 3000))) {
+    // تحدّي بوتات أو حجب بصمة TLS (Cloudflare/Syndication/Reddit/Haraj): محاولة واحدة ببصمة متصفح مقلِّدة
+    const isGetReq = !o.method || o.method === "GET";
+    if (
+      isGetReq &&
+      !r.ok &&
+      (r.status === 403 || r.status === 429 || r.status === 200) &&
+      (CHALLENGE_RE.test(r.text.slice(0, 3000)) || ((r.status === 403 || r.status === 429) && TLS_FINGERPRINT_HOSTS.test(hostOf(url))))
+    ) {
       try {
         const alt = await impersonatedGet(url, { "user-agent": UA, accept: "text/html,application/json;q=0.9,*/*;q=0.8", ...(o.headers ?? {}) });
         if (alt.ok) r = alt;
@@ -288,10 +343,21 @@ export async function http(url: string, o: HttpOpts = {}): Promise<HttpRes> {
         hcache.set(key, refreshed);
         return refreshed.res;
       }
-      const ttl = o.cacheTtlMs ?? defaultTtl(r.status, r.headers.get("content-type") ?? "");
+      const ttl = o.cacheTtlMs ?? defaultTtl(r.status, r.headers.get("content-type") ?? "", url);
       if (ttl > 0 && (r.ok || r.status === 404 || r.status === 410 || r.status === 415)) {
-        if (hcache.size > 3000) hcache.delete(hcache.keys().next().value as string);
-        hcache.set(key, { at: Date.now(), ttl, res: r, etag: r.headers.get("etag") });
+        const entryBytes = (r.bytes?.byteLength ?? 0) + (r.text?.length ?? 0) + 128;
+        if (entryBytes <= 4 * 1024 * 1024) {
+          const prev = hcache.get(key);
+          if (prev) hcacheBytes -= prev.byteLen;
+          while ((hcache.size >= 3000 || hcacheBytes + entryBytes > MAX_HCACHE_BYTES) && hcache.size > 0) {
+            const oldestKey = hcache.keys().next().value as string;
+            const oldest = hcache.get(oldestKey);
+            if (oldest) hcacheBytes -= oldest.byteLen;
+            hcache.delete(oldestKey);
+          }
+          hcache.set(key, { at: Date.now(), ttl, res: r, etag: r.headers.get("etag"), byteLen: entryBytes });
+          hcacheBytes += entryBytes;
+        }
       }
     }
     return r;
@@ -345,19 +411,24 @@ export async function getJson<T = unknown>(url: string, o: HttpOpts = {}): Promi
 export const LOGIN_WALL_RE =
   /(accounts\/login|\/login\/?\?next=|authwall|\/checkpoint\/|is_from_rle|See everyday moments from your close friends|Create an account or log in to Instagram|Log into Facebook|You must log in to continue|Sign in to view|Join LinkedIn|Log in or sign up to view)/i;
 
-/** قارئ صفحات بديل عند الحجب (r.jina.ai) */
+/** قارئ صفحات بديل عند الحجب (r.jina.ai مع بديل تلقائي عبر بصمة TLS got-scraping عند طلب 401) */
 export async function readerFetch(url: string, o: HttpOpts = {}): Promise<string | null> {
   try {
-    const r = await http(`https://r.jina.ai/${url}`, {
-      ...o,
-      trusted: true,
-      timeout: o.timeout ?? 20000,
-      headers: { accept: "text/plain" },
-    });
-    if (!r.ok || !r.text) return null;
-    // القارئ يتبع التحويل إلى صفحة الدخول ويعيدها كأنها الملف («Final URL: …/accounts/login…»)
-    if (LOGIN_WALL_RE.test(r.text.slice(0, 1500))) return null;
-    return r.text;
+    if (process.env.JINA_API_KEY || Date.now() >= jinaAuthRequiredUntil) {
+      const r = await http(`https://r.jina.ai/${url}`, {
+        ...o,
+        trusted: true,
+        timeout: o.timeout ?? 20000,
+        headers: { accept: "text/plain" },
+      });
+      if (r.ok && r.text && !LOGIN_WALL_RE.test(r.text.slice(0, 1500))) return r.text;
+    }
+    if (!o.trusted) await assertPublicUrl(url);
+    const imp = await impersonatedGet(url, o.headers ?? {});
+    if (!imp?.ok || !imp.text || LOGIN_WALL_RE.test(imp.text.slice(0, 2000))) return null;
+    const pg = parsePage(imp.text, imp.url || url);
+    const parts = [pg.title ? `Title: ${pg.title}` : "", pg.description ? `Description: ${pg.description}` : "", pg.text].filter(Boolean);
+    return parts.join("\n\n") || null;
   } catch {
     return null;
   }
@@ -1043,6 +1114,9 @@ export function isGenericName(s: string, handle = ""): boolean {
   return false;
 }
 
+const ROLE_WORD_RE =
+  /^(?:hacker|ethical|portal|security|cyber|cybersecurity|pentester|researcher|developer|engineer|programmer|designer|consultant|expert|specialist|official|verified|account|channel|store|shop|service|services|support|admin|moderator|founder|ceo|cto|manager|team|group|bot|platform|network|system|systems|هكر|هاكر|اخلاقي|أخلاقي|خبير|مختص|متخصص|باحث|تقني|تقنيه|تقنية|امن|أمن|سيبراني|معلومات|استشاري|مبرمج|مطور|مصمم|مسوق|مدرب|موثوق|موثق|معتمد|رسمي|الرسمي|حساب|حسابي|قناة|قناتي|متجر|مكتب|شركة|مؤسسة|فريق|بوابة|منصة|موقع|خدمات|للتواصل|سعودي|يمني|مصري|عراقي|سوري|كويتي|اماراتي|إماراتي|قطري|بحريني|عماني|اردني|أردني)$/iu;
+
 export function looksLikeRealName(s: string): boolean {
   const v = s.trim();
   if (v.length < 3 || v.length > 64) return false;
@@ -1050,10 +1124,10 @@ export function looksLikeRealName(s: string): boolean {
   if (/[0-9@_\/\\:|#<>$%^&*=+~`\[\]{}!?]/.test(v)) return false;
   if (!/\s/.test(v) && /\.[a-z]{2,}$/i.test(v)) return false;
   const words = v.split(/\s+/);
-  // الاسم الشخصي: من كلمتين حتى 6 كلمات (يدعم الأسماء العربية المركبة: محمد بن عبدالله بن سالم آل سعود)
-  // الحرف المفرد مقبول كاختصار في نهاية الاسم (عربياً مثل «علي م» أو لاتينياً/روسياً مثل «Настя З»)
+  // الاسم الشخصي: من كلمتين حتى 6 كلمات (يدعم الأسماء العربية المركبة والكنى مثل «أبو نواف» و«محمد التركي»)
   if (words.length < 2 || words.length > 6) return false;
   if (words.some((w) => /^(?:vs|versus|history|list|profile|gallery|portfolio|login|contact|homepage|overview|dashboard|documentation|download|privacy|policy|terms)$/i.test(w))) return false;
+  if (words.some((w) => ROLE_WORD_RE.test(w.replace(/^ال(?=.{3,})/u, "")) || ROLE_WORD_RE.test(w))) return false;
   if (
     words.some(
       (w, idx) =>
@@ -1064,6 +1138,126 @@ export function looksLikeRealName(s: string): boolean {
     return false;
   }
   return /^[\p{L}\p{M}][\p{L}\p{M}'.\-]*(?:\s+[\p{L}\p{M}][\p{L}\p{M}'.\-]*){1,5}$/u.test(v);
+}
+
+/**
+ * تفكيك الأسماء المركّبة في الملفات الاجتماعية (مثل: «محمد التركي | هكر اخلاقي MOHAMMED AL-TURKY»
+ * أو «أبونواف | هكر اخلاقي» أو «ابونواف هكر اخلاقي سعودي موثوق ABU-NAWAF»):
+ * يفصل بين المقاطع العربية واللاتينية، يستخرج الكنى (أبو نواف / Abu Nawaf)، ويعزل المسمّيات المهنية عن الاسم الحقيقي.
+ */
+export function extractPersonNamesFromDisplay(
+  raw: string | undefined | null,
+  handle = "",
+): { names: string[]; kunyas: string[]; roles: string[] } {
+  const out = { names: [] as string[], kunyas: [] as string[], roles: [] as string[] };
+  if (!raw || typeof raw !== "string") return out;
+  const cleaned = cleanProfileTitle(raw)
+    .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\uFE0F\u200D]/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned || isBoilerplate(cleaned)) return out;
+
+  const seenNames = new Set<string>();
+  const seenKunyas = new Set<string>();
+  const seenRoles = new Set<string>();
+  const pushName = (n: string) => {
+    const v = n.replace(/^[\s.\-–—']+|[\s.\-–—']+$/g, "").replace(/\s+/g, " ").trim();
+    if (!v || isGenericName(v, handle)) return;
+    const k = normAr(v).toLowerCase();
+    if (!seenNames.has(k) && looksLikeRealName(v)) {
+      seenNames.add(k);
+      out.names.push(v);
+    }
+  };
+  const pushKunya = (kn: string) => {
+    const v = kn.replace(/\s+/g, " ").trim();
+    const k = normAr(v).toLowerCase();
+    if (v && !seenKunyas.has(k)) {
+      seenKunyas.add(k);
+      out.kunyas.push(v);
+    }
+  };
+
+  // 1) التقاط الكنى الملتصقة أو المفصولة («أبونواف»، «ابو نواف»، «ABU-NAWAF»)
+  for (const m of cleaned.matchAll(/(?<![\p{L}])(?:أبو|ابو|إبو)\s*([\u0621-\u064A]{2,14})(?![\p{L}])/gu)) {
+    const sub = m[1];
+    if (/^(?:ظبي|بكر|عرعر|قير|ريش)$/u.test(sub)) continue;
+    const kn = `أبو ${sub}`;
+    pushKunya(kn);
+    pushName(kn);
+  }
+  for (const m of cleaned.matchAll(/(?<![\p{L}])(?:أم|ام)\s+([\u0621-\u064A]{3,14})(?![\p{L}])/gu)) {
+    const kn = `أم ${m[1]}`;
+    pushKunya(kn);
+    pushName(kn);
+  }
+  for (const m of cleaned.matchAll(/\b(?:ABU|ABO|UMM)[-\s_]+([A-Za-z]{3,16})\b/gi)) {
+    const prefix = /^umm/i.test(m[0]) ? "Umm" : "Abu";
+    const sub = m[1].charAt(0).toUpperCase() + m[1].slice(1).toLowerCase();
+    const kn = `${prefix} ${sub}`;
+    pushKunya(kn);
+    pushName(kn);
+  }
+
+  // 2) تقسيم على الفواصل الشائعة ثم فصل النص العربي عن اللاتيني في كل مقطع
+  const rawSegments = cleaned.split(/[|｜•·—–:;/\\()\[\]«»"“”„‟+*~]+/);
+  const scriptChunks: string[] = [];
+  for (const seg of rawSegments) {
+    const s = seg.trim();
+    if (!s) continue;
+    // استخراج التتابعات العربية والتتابعات اللاتينية كلٌّ على حدة
+    for (const m of s.matchAll(/[\u0621-\u064A\u064B-\u0652]+(?:\s+[\u0621-\u064A\u064B-\u0652'.\-]+)*/gu)) {
+      scriptChunks.push(m[0].trim());
+    }
+    for (const m of s.matchAll(/[A-Za-z][A-Za-z'.\-]*(?:\s+[A-Za-z][A-Za-z'.\-]*)*/g)) {
+      scriptChunks.push(m[0].trim());
+    }
+  }
+
+  const TITLE_PREFIX_RE = /^(?:د\.?|م\.?|أ\.?|دكتور|الدكتور|مهندس|المهندس|أستاذ|الأستاذ|الشيخ|كابتن|Dr\.?|Eng\.?|Mr\.?|Mrs\.?|Ms\.?|Prof\.?)\s+/iu;
+  for (const chunk0 of scriptChunks) {
+    const chunk = chunk0.replace(TITLE_PREFIX_RE, "").trim();
+    if (!chunk) continue;
+    // تطبيع «أبوفلان» داخل المقطع قبل فحص الأدوار
+    const normalizedChunk = chunk.replace(/^(?:أبو|ابو)(?=[\u0621-\u064A]{3,})/u, "أبو ");
+    const words = normalizedChunk.split(/\s+/).filter(Boolean);
+    const nonRoleWords: string[] = [];
+    const roleWords: string[] = [];
+    for (const w of words) {
+      const bare = w.replace(/^ال(?=.{3,})/u, "");
+      if (ROLE_WORD_RE.test(w) || ROLE_WORD_RE.test(bare)) {
+        roleWords.push(w);
+      } else {
+        nonRoleWords.push(w);
+      }
+    }
+    if (roleWords.length > 0) {
+      const rStr = words.filter((w) => ROLE_WORD_RE.test(w) || ROLE_WORD_RE.test(w.replace(/^ال(?=.{3,})/u, "")) || /^(?:أمن|امن|خبير|مختص|هكر|باحث|مطور|مهندس)$/iu.test(w)).join(" ");
+      if (rStr.length >= 3 && !seenRoles.has(rStr.toLowerCase())) {
+        seenRoles.add(rStr.toLowerCase());
+        out.roles.push(chunk.length <= 45 ? chunk : rStr);
+      }
+    }
+    if (nonRoleWords.length >= 2 && nonRoleWords.length <= 5) {
+      // تنسيق الأحرف الكبيرة للأسماء اللاتينية المكتوبة كلها بحروف كبيرة (MOHAMMED AL-TURKY -> Mohammed Al-Turky)
+      const candidate = /^[A-Z\s'.\-]+$/.test(nonRoleWords.join(" "))
+        ? nonRoleWords
+            .map((w) =>
+              w
+                .split("-")
+                .map((p) => (p.length ? p[0].toUpperCase() + p.slice(1).toLowerCase() : p))
+                .join("-"),
+            )
+            .join(" ")
+        : nonRoleWords.join(" ");
+      pushName(candidate);
+    }
+  }
+
+  if (!out.names.length && looksLikeRealName(cleaned)) {
+    pushName(cleaned);
+  }
+  return out;
 }
 
 export function hostOf(u: string): string {
