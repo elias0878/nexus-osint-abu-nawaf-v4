@@ -130,6 +130,8 @@ export default function HomePage() {
   // P-25
   const [statusF, setStatusF] = useState("all");
   const [retF, setRetF] = useState("all");
+  const [invQ, setInvQ] = useState("");
+  const [invView, setInvView] = useState<"cards" | "rows">("cards");
   const [now, setNow] = useState(() => Date.now());
 
   const seeds = useMemo(() => parseSeeds(text), [text]);
@@ -279,7 +281,12 @@ export default function HomePage() {
     setCustomTpls(list);
     localStorage.setItem("nexus_custom_tpls", JSON.stringify(list));
   };
-  const listF = list.filter((i) => (statusF === "all" || i.status === statusF) && (retF === "all" || (i.retention ?? "temporary") === retF));
+  const listF = list.filter(
+    (i) =>
+      (statusF === "all" || i.status === statusF) &&
+      (retF === "all" || (i.retention ?? "temporary") === retF) &&
+      (!invQ.trim() || i.seed.toLowerCase().includes(invQ.trim().toLowerCase()) || String(i.id) === invQ.trim()),
+  );
 
   const focusEffect = (f: Focus) => {
     const active = modules.filter((m) => !m.post && !opts.excludedModules.includes(m.id) && (!m.collect || opts.scope.collect[m.collect as keyof typeof DEFAULT_COLLECT]));
@@ -290,32 +297,35 @@ export default function HomePage() {
 
   const liveCount = list.filter((i) => i.status === "running" || i.status === "queued").length;
   const doneCount = list.filter((i) => i.status === "done").length;
+  const totalEntities = list.reduce((acc, i) => acc + (i.entityCount ?? 0), 0);
 
   return (
-    <main className="mx-auto max-w-6xl px-4 py-7">
+    <main className="mx-auto max-w-7xl px-4 py-6">
       <header className="nexus-glass mb-6 flex flex-col gap-4 rounded-2xl px-5 py-4 lg:flex-row lg:items-center lg:justify-between">
         <div className="flex items-center gap-3.5">
           {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img src="/brand/nexus-logo.svg" alt="NEXUS OSINT" className="h-11 w-11 rounded-xl border border-cyan-500/30 bg-slate-950/70 p-1 shadow-lg shadow-cyan-950/50" />
+          <img src="/brand/nexus-logo.svg" alt="NEXUS OSINT" className="h-12 w-12 rounded-xl border border-cyan-400/40 bg-slate-950/80 p-1 shadow-[0_0_24px_-4px_rgba(6,182,212,0.45)]" />
           <div>
             <div className="flex flex-wrap items-center gap-2">
               <h1 className="text-2xl font-black tracking-tight">
-                <span className="bg-gradient-to-l from-emerald-300 via-cyan-300 to-sky-400 bg-clip-text text-transparent">NEXUS</span>{" "}
+                <span className="bg-gradient-to-l from-emerald-300 via-cyan-300 to-violet-400 bg-clip-text text-transparent">NEXUS</span>{" "}
                 <span className="text-slate-100">OSINT</span>
               </h1>
-              <span className="tactical-badge mono rounded-full px-2.5 py-0.5 text-[10px] font-bold">v4.0 · TACTICAL</span>
+              <span className="tactical-badge mono rounded-full px-2.5 py-0.5 text-[10px] font-bold">v6.0 · COMMAND OS</span>
             </div>
-            <p className="text-[11px] text-slate-400">منصّة الاستخبارات السيبرانية التكتيكية · بصمة الوجه العصبية 128D · Admiralty A–F · حزم استخبارات خفيفة</p>
+            <p className="text-[11px] text-slate-400">
+              منصّة الاستخبارات السيبرانية المتقدمة · الخريطة التفاعلية بالصور المصغّرة · الإجراءات الفورية ⚡ · تحليل الخطاب والسِّيَر والتسلسل الزمني
+            </p>
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <RoleBar />
-          <button onClick={openCleanup} title="معاينة ثم تأكيد: حذف المؤقت المنتهي وتقليم سجلات المؤقت فقط (بوابة موافقة)" className="rounded-lg border border-slate-700/80 bg-slate-900/50 px-3 py-1.5 text-xs transition hover:border-rose-400/70 hover:text-rose-200">🧹 تنظيف…</button>
-          <button onClick={() => setShowSettings(true)} className="rounded-lg border border-cyan-600/50 bg-cyan-500/10 px-3 py-1.5 text-xs text-cyan-200 transition hover:border-cyan-400 hover:bg-cyan-500/20">🔑 API والمحركات</button>
+          <button onClick={openCleanup} title="معاينة ثم تأكيد: حذف المؤقت المنتهي وتقليم سجلات المؤقت فقط (بوابة موافقة)" className="rounded-xl border border-slate-700/80 bg-slate-900/60 px-3 py-1.5 text-xs transition hover:border-rose-400/70 hover:text-rose-200">🧹 تنظيف…</button>
+          <button onClick={() => setShowSettings(true)} className="rounded-xl border border-cyan-500/50 bg-cyan-500/12 px-3 py-1.5 text-xs font-bold text-cyan-200 transition hover:border-cyan-400 hover:bg-cyan-500/22">🔑 API والمحركات</button>
         </div>
       </header>
 
-      <div className="mb-5 grid grid-cols-2 gap-3 md:grid-cols-4">
+      <div className="mb-5 grid grid-cols-2 gap-3 md:grid-cols-5">
         <div className="nexus-kpi rounded-xl px-4 py-3">
           <div className="text-[11px] text-slate-400">إجمالي التحقيقات</div>
           <div className="mono mt-0.5 text-xl font-black text-slate-100">{list.length}</div>
@@ -332,6 +342,10 @@ export default function HomePage() {
           <div className="mono mt-0.5 text-xl font-black text-emerald-300">{doneCount}</div>
         </div>
         <div className="nexus-kpi rounded-xl px-4 py-3">
+          <div className="text-[11px] text-slate-400">الكيانات المرصودة</div>
+          <div className="mono mt-0.5 text-xl font-black text-cyan-200">{totalEntities.toLocaleString("en")}</div>
+        </div>
+        <div className="nexus-kpi col-span-2 rounded-xl px-4 py-3 md:col-span-1">
           <div className="text-[11px] text-slate-400">وحدات الاستخبارات</div>
           <div className="mono mt-0.5 text-xl font-black text-violet-300">{modules.length || "60"}</div>
         </div>
@@ -618,32 +632,166 @@ export default function HomePage() {
       </section>
 
       <section className="mt-8">
-        <div className="mb-3 flex flex-wrap items-center gap-3">
-          <h2 className="text-lg font-bold">التحقيقات</h2>
-          <span className="mono rounded-md bg-slate-800 px-2 py-0.5 text-xs text-slate-400">{listF.length}/{list.length}</span>
+        <div className="mb-3 flex flex-wrap items-center gap-2.5">
+          <h2 className="text-lg font-black text-slate-100">🛰 سجلّ العمليات والتحقيقات</h2>
+          <span className="mono rounded-lg border border-cyan-500/30 bg-cyan-500/10 px-2 py-0.5 text-xs font-bold text-cyan-200">{listF.length}/{list.length}</span>
+          <input
+            value={invQ}
+            onChange={(e) => setInvQ(e.target.value)}
+            placeholder="🔎 ابحث باسم الهدف أو رقم التحقيق…"
+            className="w-52 rounded-xl border border-slate-700/90 bg-slate-950/90 px-3 py-1.5 text-xs text-slate-200 placeholder:text-slate-500 focus:border-cyan-400 focus:outline-none sm:w-64"
+          />
           {/* P-25: الحالات الست مع تعريفاتها */}
-          <select value={statusF} onChange={(e) => setStatusF(e.target.value)} className="rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-xs" title={statusF !== "all" ? `${STATUS_HELP[statusF]?.def} — ${STATUS_HELP[statusF]?.resume}` : "كل الحالات"}>
+          <select value={statusF} onChange={(e) => setStatusF(e.target.value)} className="rounded-xl border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs" title={statusF !== "all" ? `${STATUS_HELP[statusF]?.def} — ${STATUS_HELP[statusF]?.resume}` : "كل الحالات"}>
             <option value="all">كل الحالات</option>
             {Object.entries(STATUS_HELP).map(([k, h]) => (
               <option key={k} value={k} title={h.def}>{STATUS_LABELS_LOCAL[k] ?? k}</option>
             ))}
           </select>
-          <select value={retF} onChange={(e) => setRetF(e.target.value)} className="rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-xs">
+          <select value={retF} onChange={(e) => setRetF(e.target.value)} className="rounded-xl border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs">
             <option value="all">كل سياسات الاحتفاظ</option>
             {Object.entries(RETENTION).map(([k, r]) => (
               <option key={k} value={k}>{r.icon} {r.label}</option>
             ))}
           </select>
           <Help text={HELP.retention} />
+          <div className="mr-auto flex overflow-hidden rounded-xl border border-slate-700/90 bg-slate-950/80 text-xs">
+            <button
+              type="button"
+              onClick={() => setInvView("cards")}
+              className={`px-2.5 py-1 font-semibold ${invView === "cards" ? "bg-cyan-500/20 text-cyan-200" : "text-slate-400 hover:text-slate-200"}`}
+            >
+              ▦ بطاقات
+            </button>
+            <button
+              type="button"
+              onClick={() => setInvView("rows")}
+              className={`px-2.5 py-1 font-semibold ${invView === "rows" ? "bg-cyan-500/20 text-cyan-200" : "text-slate-400 hover:text-slate-200"}`}
+            >
+              ☰ جدول مدمج
+            </button>
+          </div>
         </div>
         {statusF !== "all" && STATUS_HELP[statusF] && (
-          <div className="mb-2 rounded-lg border border-slate-800 bg-slate-900/40 px-3 py-1.5 text-[11px] text-slate-400">
+          <div className="mb-2 rounded-xl border border-slate-800 bg-slate-900/40 px-3 py-1.5 text-[11px] text-slate-400">
             <b className="text-slate-200">{STATUS_LABELS_LOCAL[statusF]}:</b> {STATUS_HELP[statusF].def} · <b>متى:</b> {STATUS_HELP[statusF].when} · <b>الاستئناف:</b> {STATUS_HELP[statusF].resume}
           </div>
         )}
         {list.length === 0 ? (
-          <div className="rounded-xl border border-dashed border-slate-800 p-8 text-center text-sm text-slate-500">
+          <div className="rounded-2xl border border-dashed border-slate-800 p-10 text-center text-sm text-slate-500">
             {loaded ? "لا تحقيقات بعد — ابدأ بكتابة هدف في الأعلى" : "جارٍ التحميل…"}
+          </div>
+        ) : invView === "cards" ? (
+          <div className="grid gap-3 md:grid-cols-2 lg:grid-cols-3">
+            {listF.map((i) => {
+              const ret = (i.retention ?? "temporary") as Retention;
+              const R = RETENTION[ret];
+              return (
+                <div key={i.id} className="nexus-card-interactive flex flex-col justify-between rounded-2xl p-3.5">
+                  <div>
+                    <div className="flex items-start justify-between gap-2">
+                      <Link href={`/inv/${i.id}`} className="flex min-w-0 flex-1 items-center gap-2">
+                        <span
+                          className="grid h-9 w-9 shrink-0 place-items-center rounded-xl border border-slate-700/80 bg-slate-950 text-base"
+                          style={{ color: TYPE_COLORS[i.seedType] }}
+                          title={TYPE_LABELS[i.seedType]}
+                        >
+                          {TYPE_ICONS[i.seedType]}
+                        </span>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5 text-[10px] text-slate-400">
+                            <span className="mono font-bold text-slate-500">#{i.id}</span>
+                            <span>·</span>
+                            <span>{TYPE_LABELS[i.seedType] ?? i.seedType}</span>
+                          </div>
+                          <div className="mono truncate text-sm font-bold text-slate-100 hover:text-cyan-300" dir="ltr" title={i.seed}>
+                            {i.seed}
+                          </div>
+                        </div>
+                      </Link>
+                      <StatusBadge s={i.status} size="sm" />
+                    </div>
+
+                    <div className="mt-2.5 flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
+                      <span className="rounded-md bg-slate-900/90 px-2 py-0.5">
+                        🗂 <b className="mono text-slate-200">{i.entityCount}</b> كيان
+                      </span>
+                      {i.pending ? (
+                        <span className="rounded-md bg-cyan-950/50 px-2 py-0.5 text-cyan-300">
+                          ⏳ {i.pending} متبقٍ
+                        </span>
+                      ) : null}
+                      <span className={`rounded-md px-1.5 py-0.5 text-[10px] ring-1 ${R.style}`}>
+                        {R.icon} {R.label}
+                      </span>
+                      <span className="mono mr-auto text-[10px] text-slate-500">{fmtTs(i.createdAt, { seconds: false })}</span>
+                    </div>
+
+                    {i.live && i.pct != null && (
+                      <div className="mt-2">
+                        <div className="h-1.5 w-full overflow-hidden rounded-full bg-slate-900">
+                          <div className="h-full bg-gradient-to-l from-emerald-400 to-cyan-400 transition-all" style={{ width: `${Math.max(5, i.pct)}%` }} />
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* شريط الاختصارات الفورية للتحقيق */}
+                  <div className="mt-3 flex flex-wrap items-center gap-1.5 border-t border-slate-800/80 pt-2.5 text-[11px]">
+                    <Link
+                      href={`/inv/${i.id}`}
+                      className="rounded-lg border border-cyan-500/40 bg-cyan-500/15 px-2.5 py-1 font-bold text-cyan-200 hover:bg-cyan-500/25"
+                    >
+                      🕵️ فتح
+                    </Link>
+                    <Link
+                      href={`/inv/${i.id}?tab=graph`}
+                      className="rounded-lg border border-slate-700 bg-slate-900/80 px-2 py-1 text-slate-200 hover:border-emerald-400 hover:text-emerald-200"
+                      title="فتح الخريطة التفاعلية مباشرة"
+                    >
+                      🗺 الخريطة
+                    </Link>
+                    <a
+                      href={`/api/investigations/${i.id}/pir?format=html&reportMode=biographical`}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="rounded-lg border border-slate-700 bg-slate-900/80 px-2 py-1 text-violet-200 hover:border-violet-400"
+                      title="فتح تقرير السِّيَر والملف السردي"
+                    >
+                      📖 السيرة
+                    </a>
+                    <a
+                      href={`/api/investigations/${i.id}/pir?format=html&reportMode=chronological`}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="rounded-lg border border-slate-700 bg-slate-900/80 px-2 py-1 text-amber-200 hover:border-amber-400"
+                      title="فتح تقرير التسلسل الزمني الشامل"
+                    >
+                      ⏱ زمني
+                    </a>
+                    <div className="mr-auto flex items-center gap-1">
+                      <select
+                        value={i.retention ?? "temporary"}
+                        onChange={(e) => setRetention(i.id, e.target.value as Retention)}
+                        title="سياسة الاحتفاظ"
+                        className="rounded-lg border border-slate-700 bg-slate-950 px-1 py-0.5 text-[10px] text-slate-300"
+                      >
+                        {Object.entries(RETENTION).map(([k, r]) => (
+                          <option key={k} value={k}>{r.icon}</option>
+                        ))}
+                      </select>
+                      <button
+                        onClick={() => setDelTarget(i)}
+                        title="حذف التحقيق"
+                        className="rounded-lg border border-slate-800 px-1.5 py-0.5 text-slate-500 hover:border-rose-500 hover:text-rose-300"
+                      >
+                        🗑
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
           </div>
         ) : (
           <div className="grid gap-2">

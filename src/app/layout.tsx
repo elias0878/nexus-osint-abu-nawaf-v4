@@ -4,8 +4,8 @@ import "./globals.css";
 import { ConfirmHost } from "@/components/ui";
 
 export const metadata: Metadata = {
-  title: "NEXUS OSINT v4.0 — منصة الاستخبارات التكتيكية",
-  description: "منصة OSINT التكتيكية: مسح الهويات والحسابات والبصمة الحيوية للوجوه 128D وحزم الاستخبارات والأرشيف.",
+  title: "NEXUS OSINT v6.0 — منظومة الاستخبارات التكتيكية المتقدمة",
+  description: "منصة OSINT التكتيكية: الخريطة التفاعلية بالصور المصغرة، الإجراءات الفورية، تحليل الخطاب الكامل، السِّيَر والتسلسل الزمني، وبصمة الوجه 128D.",
 };
 
 export const viewport: Viewport = { themeColor: "#030712" };

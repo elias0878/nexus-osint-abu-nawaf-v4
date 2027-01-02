@@ -44,9 +44,9 @@ export function CopyButton({ text, label = "نسخ" }: { text: string; label?: s
 
 export function Card({ title, hint, children, className = "" }: { title?: ReactNode; hint?: ReactNode; children: ReactNode; className?: string }) {
   return (
-    <div className={`rounded-xl border border-slate-800 bg-slate-900/40 p-3 ${className}`}>
-      {title && <div className="mb-1 text-sm font-bold text-slate-200">{title}</div>}
-      {hint && <div className="mb-2 text-[11px] text-slate-500">{hint}</div>}
+    <div className={`rounded-2xl border border-slate-800/90 bg-gradient-to-b from-slate-900/65 to-slate-950/80 p-3.5 shadow-[0_12px_32px_-20px_rgba(0,0,0,0.85)] transition-colors hover:border-slate-700/90 ${className}`}>
+      {title && <div className="mb-1 flex items-center justify-between gap-2 text-sm font-bold text-slate-100">{title}</div>}
+      {hint && <div className="mb-2.5 text-[11px] leading-relaxed text-slate-400">{hint}</div>}
       <div className="space-y-2 text-sm text-slate-300">{children}</div>
     </div>
   );
@@ -104,9 +104,22 @@ export function RelBadge({ r }: { r: number }) {
 }
 
 export function Modal({ children, onClose, wide = false, xl = false }: { children: ReactNode; onClose: () => void; wide?: boolean; xl?: boolean }) {
+  useEffect(() => {
+    const onKey = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" onClick={onClose}>
-      <div className={`scroll-thin max-h-[90vh] w-full ${xl ? "max-w-6xl" : wide ? "max-w-4xl" : "max-w-xl"} overflow-auto rounded-2xl border border-slate-700 bg-slate-950 p-4 shadow-2xl`} onClick={(e) => e.stopPropagation()}>
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-3 backdrop-blur-sm sm:p-4" onClick={onClose}>
+      <div
+        className={`nx-pop scroll-thin max-h-[92vh] w-full ${
+          xl ? "max-w-6xl" : wide ? "max-w-4xl" : "max-w-xl"
+        } overflow-auto rounded-2xl border border-cyan-500/25 bg-gradient-to-b from-[#081326] to-[#030814] p-4 shadow-[0_24px_70px_-16px_rgba(0,0,0,0.95)]`}
+        onClick={(e) => e.stopPropagation()}
+      >
         {children}
       </div>
     </div>

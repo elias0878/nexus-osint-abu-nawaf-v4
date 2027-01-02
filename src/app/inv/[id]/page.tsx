@@ -24,6 +24,15 @@ import { EvidenceBox, ReverseImageView, TextIntelView } from "@/components/Intel
 import { ConnectionsTable, type ConnAction } from "@/components/ConnectionsTable";
 import { FaceModal } from "@/components/FaceModal";
 import { Card, Modal, ConfirmTyped, askConfirm, CopyButton, Help, JsonBlock, RelBadge, StatusBadge, StatusHelpLine, fmtNum, relBand } from "@/components/ui";
+import {
+  EntityQuickPopover,
+  MediaLightboxModal,
+  QuickTriggerButton,
+  buildThumbMap,
+  type QuickActionCallbacks,
+  type QuickMenuState,
+} from "@/components/QuickActionMenu";
+import type { PaletteCommand } from "@/components/CommandPalette";
 
 type Tab = "summary" | "connections" | "graph" | "entities" | "results" | "media" | "logs" | "health" | "settings" | "timeline";
 
@@ -283,6 +292,23 @@ export default function InvestigationPage() {
   const [delBranch, setDelBranch] = useState<number[] | null>(null);
   const [faceModalUrl, setFaceModalUrl] = useState<string | null>(null);
   const [addPrev, setAddPrev] = useState<{ rows: AddPreviewRow[]; groups: Record<string, number> } | null>(null);
+  // v6.0: حالات مساحة العمل التفاعلية المتقدمة
+  const [splitGraph, setSplitGraph] = useState(false);
+  const [entityView, setEntityView] = useState<"cards" | "table">("cards");
+  const [mediaFilter, setMediaFilter] = useState<"all" | "avatar" | "post" | "faces">("all");
+  const [mediaSize, setMediaSize] = useState<"lg" | "md" | "sm">("md");
+  const [quickMenu, setQuickMenu] = useState<QuickMenuState | null>(null);
+  const [lightboxEnt, setLightboxEnt] = useState<EntityDTO | null>(null);
+  const [inspectModalEnt, setInspectModalEnt] = useState<EntityDTO | null>(null);
+  const [focusReq, setFocusReq] = useState<{ id: number; seq: number } | null>(null);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const t = new URLSearchParams(window.location.search).get("tab") as Tab | null;
+    if (t && ["summary", "connections", "graph", "entities", "results", "media", "logs", "health", "settings", "timeline"].includes(t)) {
+      setTab(t);
+    }
+  }, []);
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     const t = setInterval(() => setNow(Date.now()), 30000);
@@ -400,12 +426,14 @@ export default function InvestigationPage() {
     return { total, highAB12, codes: [...codes.entries()].sort((a, b) => a[0].localeCompare(b[0])) };
   }, [visible]);
 
+  const inspectTarget = inspectModalEnt ?? one;
+
   useEffect(() => {
     let alive = true;
     const t0 = setTimeout(() => {
       setEntRes(null);
-      if (!one) return;
-      fetch(`/api/investigations/${id}/results?entityId=${one.id}`)
+      if (!inspectTarget) return;
+      fetch(`/api/investigations/${id}/results?entityId=${inspectTarget.id}`)
         .then((r) => r.json())
         .then((d) => alive && setEntRes(Array.isArray(d) ? d : []))
         .catch(() => alive && setEntRes([]));
@@ -414,7 +442,7 @@ export default function InvestigationPage() {
       alive = false;
       clearTimeout(t0);
     };
-  }, [one?.id, id, resCount]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [inspectTarget?.id, id, resCount]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     const k = (e: KeyboardEvent) => {
@@ -639,6 +667,149 @@ export default function InvestigationPage() {
     if (d && !d._pending) say(d.message ?? `↻ أُعيد ${d.ran} تشغيل — ${d.found} جديد`);
   };
 
+  // v6.0: خريطة الصور المصغّرة الموحّدة لكل الكيانات + أفعال النوافذ السريعة الشاملة
+  const thumbMap = useMemo(() => buildThumbMap(entities, data?.edges ?? []), [entities, data?.edges]);
+
+  const primaryAvatar = useMemo(() => {
+    for (const e of visible) {
+      if (e.depth === 0 && thumbMap.has(e.id)) return thumbMap.get(e.id)!;
+    }
+    for (const e of visible) {
+      if (isEntityConfirmed(e) && ACCOUNT_TYPES.has(e.type) && thumbMap.has(e.id)) return thumbMap.get(e.id)!;
+    }
+    const av = images.find((im) => im.data?.kind === "avatar");
+    return av?.value ?? null;
+  }, [visible, thumbMap, isEntityConfirmed, images]);
+
+  const filteredImages = useMemo(() => {
+    if (mediaFilter === "all") return images;
+    if (mediaFilter === "avatar") return images.filter((e) => e.data?.kind === "avatar" || /avatar|profile/i.test(`${e.label ?? ""} ${e.value}`));
+    if (mediaFilter === "faces") return images.filter((e) => Boolean(e.data?.face_verified || Number(e.data?.faces_detected ?? 0) > 0 || e.data?.dhash));
+    return images.filter((e) => e.data?.kind !== "avatar");
+  }, [images, mediaFilter]);
+
+  const openQuick = useCallback(
+    (e: EntityDTO, coords: { x: number; y: number }, customThumb?: string) => {
+      setQuickMenu({
+        entity: e,
+        x: coords.x,
+        y: coords.y,
+        thumb: customThumb ?? thumbMap.get(e.id),
+      });
+    },
+    [thumbMap],
+  );
+
+  const openQuickMouse = useCallback(
+    (e: EntityDTO, ev: React.MouseEvent) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      openQuick(e, { x: ev.clientX, y: ev.clientY });
+    },
+    [openQuick],
+  );
+
+  const openQuickById = useCallback(
+    (eid: number, ev: React.MouseEvent) => {
+      const ent = byId.get(eid);
+      if (ent) openQuickMouse(ent, ev);
+    },
+    [byId, openQuickMouse],
+  );
+
+  const openQuickByValue = useCallback(
+    (value: string, fallbackType: string, ev: React.MouseEvent) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const found =
+        entities.find((x) => x.value.toLowerCase() === value.toLowerCase()) ??
+        ({
+          id: -1,
+          investigationId: id,
+          type: fallbackType,
+          value,
+          label: value,
+          confidence: 80,
+          status: "done",
+          depth: 1,
+          ignored: false,
+          sourceModule: "summary",
+          createdAt: new Date().toISOString(),
+          data: { relevance: 80, corroborated: true },
+        } as unknown as EntityDTO);
+      openQuick(found, { x: ev.clientX, y: ev.clientY });
+    },
+    [entities, id, openQuick],
+  );
+
+  const quickActions: QuickActionCallbacks = useMemo(
+    () => ({
+      onInspect: (e) => {
+        if (e.id > 0) setSelected([e.id]);
+        setInspectModalEnt(e.id > 0 ? byId.get(e.id) ?? e : e);
+      },
+      onRunModules: (e) => {
+        if (e.id > 0) {
+          setSelected([e.id]);
+          setShowRun(true);
+        } else {
+          setAddText(e.value);
+          setTab("entities");
+        }
+      },
+      onFocusGraph: (e) => {
+        if (e.id <= 0) return;
+        setSelected([e.id]);
+        if (tab !== "graph" && !splitGraph) setTab("graph");
+        setFocusReq({ id: e.id, seq: Date.now() });
+      },
+      onNewInvestigation: async (seedVal) => {
+        try {
+          const d = (await post(`/api/investigations`, { seeds: [seedVal], options: inv?.options ?? {} })) as { id?: number };
+          if (d?.id) {
+            say(`🆕 أُنشئ تحقيق جديد #${d.id} للهدف ${seedVal}`);
+            window.open(`/inv/${d.id}`, "_blank", "noopener");
+          }
+        } catch (er) {
+          say(er instanceof Error ? er.message : "تعذّر إنشاء التحقيق");
+        }
+      },
+      onFace128: (url) => setFaceModalUrl(url),
+      onVisualSimilar: (url) => void findSimilarImages(url),
+      onAnalyzeImage: (e) => e.id > 0 && void analyzeImage(e),
+      onProvenance: (url) => void showProvenance(url),
+      onOpenLightbox: (e) => setLightboxEnt(e),
+      onOpenConnections: (e) => {
+        if (e.id > 0) {
+          setConnModal({ id: e.id, title: `${String(e.data?.platform ?? TYPE_LABELS[e.type] ?? e.type)} · ${e.value}` });
+        }
+      },
+      onToggleIgnore: (e) => e.id > 0 && void entAct("ignore", [e.id], { ignored: !e.ignored }),
+      onRetry: (e) => e.id > 0 && void retry("transient", [e.id]),
+      onDeleteBranch: (e) => e.id > 0 && e.depth > 0 && setDelBranch([e.id]),
+      onCopy: () => say("📋 نُسخت القيمة إلى الحافظة"),
+    }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [byId, tab, splitGraph, inv?.options, id],
+  );
+
+  const paletteCommands: PaletteCommand[] = useMemo(
+    () => [
+      { id: "act:split", icon: "🖥", title: splitGraph ? "إيقاف وضع الشاشة المقسومة" : "تفعيل وضع الشاشة المقسومة (الخريطة + التبويب معاً)", group: "أوامر التحقيق الحالي", run: () => setSplitGraph((v) => !v) },
+      { id: "act:report", icon: "📄", title: "فتح استوديو التقارير المتقدم (PDF / أنماط متعددة)", group: "أوامر التحقيق الحالي", run: () => setReportOpen(true) },
+      { id: "act:rep-bio", icon: "📖", title: "فتح تقرير السِّيَر والملف السردي (HTML رسمي)", group: "التقارير الفورية", run: () => window.open(`/api/investigations/${id}/pir?format=html&reportMode=biographical`, "_blank") },
+      { id: "act:rep-chrono", icon: "⏱", title: "فتح تقرير التسلسل الزمني الشامل (HTML رسمي)", group: "التقارير الفورية", run: () => window.open(`/api/investigations/${id}/pir?format=html&reportMode=chronological&order=asc`, "_blank") },
+      { id: "act:rep-disc", icon: "💬", title: "فتح تقرير تحليل الخطاب والردود الكاملة (HTML رسمي)", group: "التقارير الفورية", run: () => window.open(`/api/investigations/${id}/pir?format=html&reportMode=discourse`, "_blank") },
+      { id: "tab:summary", icon: "📋", title: "الانتقال إلى تبويب الخلاصة الذكية", group: "التبويبات", run: () => setTab("summary") },
+      { id: "tab:graph", icon: "🗺", title: "الانتقال إلى الخريطة التفاعلية بالصور المصغّرة", group: "التبويبات", run: () => setTab("graph") },
+      { id: "tab:entities", icon: "🗂", title: "الانتقال إلى مستكشف الكيانات", group: "التبويبات", run: () => setTab("entities") },
+      { id: "tab:media", icon: "🖼", title: "الانتقال إلى معرض واستوديو الوسائط", group: "التبويبات", run: () => setTab("media") },
+      { id: "tab:connections", icon: "👥", title: "الانتقال إلى شبكة الصلات والمتابعين", group: "التبويبات", run: () => setTab("connections") },
+      { id: "tab:results", icon: "🧩", title: "الانتقال إلى نتائج الوحدات الخام", group: "التبويبات", run: () => setTab("results") },
+    ],
+    [id, splitGraph],
+  );
+
   if (error && !data) {
     return (
       <main className="mx-auto max-w-3xl px-4 py-16 text-center">
@@ -673,99 +844,165 @@ export default function InvestigationPage() {
   const confirmedPlatforms = summary?.platforms.filter((p) => p.corroborated !== false) ?? [];
   const unverifiedPlatforms = summary?.platforms.filter((p) => p.corroborated === false) ?? [];
 
+  const primaryName = summary?.target?.names?.[0]?.value ?? null;
+
   return (
-    <main className="mx-auto max-w-7xl px-3 py-4">
-      <header className="sticky top-0 z-30 -mx-3 mb-3 border-b border-slate-900 bg-slate-950/90 px-3 py-2 backdrop-blur">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex min-w-0 items-center gap-2">
-            <Link href="/" title="الرئيسية" className="font-black">
-              <span className="bg-gradient-to-l from-cyan-300 to-violet-400 bg-clip-text text-transparent">NEXUS</span>
+    <main className="mx-auto max-w-[1600px] px-3 py-3 sm:px-4">
+      <header className="nexus-glass sticky top-0 z-30 -mx-3 mb-3 border-b border-cyan-500/20 px-3 py-2.5 sm:-mx-4 sm:px-4">
+        <div className="flex flex-wrap items-center justify-between gap-2.5">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <Link
+              href="/"
+              title="العودة إلى مركز العمليات"
+              className="flex items-center gap-1.5 rounded-xl border border-cyan-500/30 bg-slate-950/80 px-2.5 py-1 text-xs font-black hover:border-cyan-400"
+            >
+              <span className="bg-gradient-to-l from-emerald-300 via-cyan-300 to-violet-400 bg-clip-text text-transparent">NEXUS</span>
+              <span className="mono text-[9px] text-slate-400">v6</span>
             </Link>
-            <span className="text-slate-700">/</span>
-            <span style={{ color: TYPE_COLORS[inv.seedType] }}>{TYPE_ICONS[inv.seedType]}</span>
-            <span className="mono max-w-[38vw] truncate text-base font-bold" dir="ltr" title={inv.seed}>
-              {inv.seed}
-            </span>
-            <StatusBadge s={status} />
-            <span className={`rounded px-1.5 py-0.5 text-[10px] ring-1 ${R.style}`} title={`${R.desc}${inv.expiresAt ? ` — يُحذف ${fmtTs(inv.expiresAt)}` : ""}`}>
-              {R.icon} {R.label}
-              {inv.expiresAt ? ` · ${fmtCountdown(inv.expiresAt, now)}` : retention === "archive" ? " · دائم" : " · يبدأ العدّ بعد الاكتمال"}
-            </span>
-            {!isRunning && pending > 0 && !autoOff && (
-              <button
-                onClick={() => act("resume")}
-                className="rounded-md bg-amber-500/15 px-2 py-0.5 text-[10px] text-amber-300 ring-1 ring-amber-700/50 hover:bg-amber-500/25"
-                title="هناك عناصر لم تُعالج بعد"
+
+            {/* الصورة المصغّرة الرئيسية للهدف مع قائمة سريعة عند الضغط */}
+            {primaryAvatar ? (
+              // eslint-disable-next-line @next/next/no-img-element
+              <img
+                src={primaryAvatar}
+                alt=""
+                referrerPolicy="no-referrer"
+                onClick={() => {
+                  const seedEnt = visible.find((e) => e.depth === 0) ?? visible[0];
+                  if (seedEnt) setLightboxEnt(seedEnt);
+                }}
+                title="اضغط لفتح استوديو الوسائط الجنائي للصورة"
+                className="h-9 w-9 shrink-0 cursor-pointer rounded-xl border border-emerald-400/50 bg-slate-950 object-cover shadow-[0_0_14px_rgba(16,185,129,0.3)] transition hover:scale-105"
+              />
+            ) : (
+              <span
+                className="grid h-9 w-9 shrink-0 place-items-center rounded-xl border border-slate-700/80 bg-slate-950 text-base"
+                style={{ color: TYPE_COLORS[inv.seedType] }}
               >
-                {pending} عنصر بانتظار المعالجة — متابعة؟
-              </button>
+                {TYPE_ICONS[inv.seedType]}
+              </span>
             )}
+
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {primaryName && (
+                  <span className="max-w-[200px] truncate text-sm font-black text-emerald-300">{primaryName}</span>
+                )}
+                <span className="mono max-w-[32vw] truncate text-sm font-bold text-slate-100" dir="ltr" title={inv.seed}>
+                  {inv.seed}
+                </span>
+                <StatusBadge s={status} size="sm" />
+                <span className={`rounded-md px-1.5 py-0.5 text-[10px] ring-1 ${R.style}`} title={`${R.desc}${inv.expiresAt ? ` — يُحذف ${fmtTs(inv.expiresAt)}` : ""}`}>
+                  {R.icon} {R.label}
+                  {inv.expiresAt ? ` · ${fmtCountdown(inv.expiresAt, now)}` : retention === "archive" ? " · دائم" : ""}
+                </span>
+              </div>
+              {!isRunning && pending > 0 && !autoOff && (
+                <button
+                  onClick={() => act("resume")}
+                  className="mt-0.5 rounded-md bg-amber-500/15 px-2 py-0.5 text-[10px] text-amber-300 ring-1 ring-amber-700/50 hover:bg-amber-500/25"
+                >
+                  ⏳ {pending} عنصر بانتظار المعالجة — استئناف الفحص
+                </button>
+              )}
+            </div>
           </div>
+
           <div className="flex flex-wrap items-center gap-1.5 text-xs">
-            <RoleBar />
+            <RoleBar
+              extraCommands={paletteCommands}
+              entities={visible}
+              onPickEntity={(e) => {
+                setSelected([e.id]);
+                setInspectModalEnt(e);
+              }}
+            />
+
+            {/* زر الشاشة المقسومة التفاعلية */}
+            <button
+              type="button"
+              onClick={() => setSplitGraph((v) => !v)}
+              title="عرض الخريطة التفاعلية جنباً إلى جنب مع أي تبويب مفتوح"
+              className={`rounded-xl border px-2.5 py-1.5 font-bold transition ${
+                splitGraph
+                  ? "border-emerald-400/70 bg-emerald-500/20 text-emerald-200 shadow-[0_0_14px_rgba(16,185,129,0.25)]"
+                  : "border-slate-700/90 bg-slate-900/80 text-slate-300 hover:border-cyan-400 hover:text-cyan-200"
+              }`}
+            >
+              🖥 {splitGraph ? "إغلاق التقسيم" : "شاشة مقسومة"}
+            </button>
+
+            {/* زر استوديو التقارير المباشر */}
+            <button
+              type="button"
+              onClick={() => setReportOpen(true)}
+              className="rounded-xl border border-cyan-400/50 bg-gradient-to-l from-cyan-500/20 to-violet-500/15 px-2.5 py-1.5 font-bold text-cyan-100 hover:border-cyan-300 hover:brightness-110"
+            >
+              📄 استوديو التقارير
+            </button>
+
             {selected.length > 0 && (
-              <button onClick={() => setShowRun(true)} className="rounded-lg bg-cyan-500 px-3 py-1.5 font-bold text-slate-950 hover:brightness-110">
-                ⚙ تشغيل مهمة ({selected.length})
+              <button onClick={() => setShowRun(true)} className="rounded-xl bg-cyan-400 px-3 py-1.5 font-black text-slate-950 hover:brightness-110">
+                ⚙ تشغيل ({selected.length})
               </button>
             )}
             {isRunning && status !== "paused" && (
-              <button onClick={() => act("pause")} className="rounded-lg border border-slate-700 px-2.5 py-1.5 hover:border-amber-400">
+              <button onClick={() => act("pause")} className="rounded-xl border border-slate-700 bg-slate-900/80 px-2.5 py-1.5 hover:border-amber-400">
                 ⏸ إيقاف مؤقت
               </button>
             )}
             {status === "paused" && !autoOff && (
-              <button onClick={() => act("resume")} className="rounded-lg border border-emerald-700 px-2.5 py-1.5 text-emerald-300 hover:bg-emerald-500/10">
+              <button onClick={() => act("resume")} className="rounded-xl border border-emerald-700 px-2.5 py-1.5 text-emerald-300 hover:bg-emerald-500/10">
                 ▶ استئناف
               </button>
             )}
             {(isRunning || status === "paused") && (
               <button
                 onClick={async () => (await askConfirm("تُلغى كل الطلبات الجارية. (إجراء حدّي — قد يتطلب موافقة المشرف). للتجميد المؤقت استخدم ⏸.", { title: "⏹ إيقاف نهائي", danger: true, confirmLabel: "⏹ إيقاف" })) && act("stop")}
-                title="إيقاف نهائي — بوابة موافقة لمن لا يملك صلاحية القرار"
-                className="rounded-lg border border-slate-700 px-2.5 py-1.5 hover:border-rose-400"
+                title="إيقاف نهائي"
+                className="rounded-xl border border-slate-700 bg-slate-900/80 px-2.5 py-1.5 hover:border-rose-400"
               >
-                ⏹ إيقاف نهائي
+                ⏹
               </button>
             )}
             {!isRunning && (
               <button
                 onClick={async () => (await askConfirm("إعادة التشغيل تمسح النتائج الحالية وتبدأ من الهدف.", { title: "↻ إعادة التشغيل", danger: true, confirmLabel: "↻ إعادة" })) && act("rerun")}
-                className="rounded-lg border border-slate-700 px-2.5 py-1.5 hover:border-cyan-400"
+                className="rounded-xl border border-slate-700 bg-slate-900/80 px-2.5 py-1.5 hover:border-cyan-400"
+                title="إعادة تشغيل الفحص"
               >
-                ↻ إعادة
+                ↻
               </button>
             )}
-            {/* P-15: ثلاث حالات احتفاظ صريحة */}
             <select
               value={retention}
               onChange={(e) => act("retention", { retention: e.target.value })}
               title={HELP.retention}
-              className="rounded-lg border border-slate-700 bg-slate-950 px-1.5 py-1.5"
+              className="rounded-xl border border-slate-700 bg-slate-950 px-1.5 py-1.5"
             >
               {Object.entries(RETENTION).map(([k, r]) => (
                 <option key={k} value={k}>{r.icon} {r.label}</option>
               ))}
             </select>
             {retention === "saved" && (
-              <button onClick={() => act("extend")} className="rounded-lg border border-slate-700 px-2 py-1.5 hover:border-cyan-400" title="تمديد الحفظ 30 يوماً من الآن">
-                ⏩ تمديد
+              <button onClick={() => act("extend")} className="rounded-xl border border-slate-700 px-2 py-1.5 hover:border-cyan-400" title="تمديد الحفظ 30 يوماً من الآن">
+                ⏩
               </button>
             )}
-            <button onClick={() => setPirOpen(true)} className="rounded-lg border border-slate-700 px-2.5 py-1.5 hover:border-cyan-400" title={HELP.pir}>
+            <button onClick={() => setPirOpen(true)} className="rounded-xl border border-slate-700 bg-slate-900/80 px-2.5 py-1.5 hover:border-cyan-400" title={HELP.pir}>
               📝 PIR
             </button>
             <div className="relative">
-              <button onClick={() => setExportOpen((v) => !v)} className="rounded-lg border border-slate-700 px-2.5 py-1.5 hover:border-cyan-400">
+              <button onClick={() => setExportOpen((v) => !v)} className="rounded-xl border border-slate-700 bg-slate-900/80 px-2.5 py-1.5 hover:border-cyan-400">
                 ⬇ تصدير ▾
               </button>
               {exportOpen && (
                 <div
-                  className="absolute left-0 top-full z-40 mt-1 w-64 overflow-hidden rounded-lg border border-slate-700 bg-slate-950 text-right shadow-xl"
+                  className="nx-pop nexus-hud absolute left-0 top-full z-40 mt-1 w-72 overflow-hidden rounded-2xl border border-cyan-500/30 text-right shadow-2xl"
                   onMouseLeave={() => setExportOpen(false)}
                 >
-                  {/* P-14: وسم الحالة قبل التصدير */}
                   <div className={`px-3 py-1.5 text-[10px] ${isPartial ? "bg-amber-500/10 text-amber-300" : "bg-emerald-500/10 text-emerald-300"}`}>
-                    {isPartial ? `⚠ غير مكتمل (partial) — ${data.progress?.pct ?? 0}% · سيُوسَم الأرشيف بذلك` : "✅ نهائي (final)"}
+                    {isPartial ? `⚠ غير مكتمل (partial) — ${data.progress?.pct ?? 0}%` : "✅ نهائي (final)"}
                     {inv.expiresAt ? ` · حذف تلقائي ${fmtTs(inv.expiresAt, { seconds: false })}` : ""}
                   </div>
                   <button
@@ -773,13 +1010,27 @@ export default function InvestigationPage() {
                       setExportOpen(false);
                       setReportOpen(true);
                     }}
-                    className="block w-full border-b border-slate-800 bg-cyan-500/10 px-3 py-2 text-right text-[11px] font-bold text-cyan-200 hover:bg-cyan-500/20"
+                    className="block w-full border-b border-slate-800 bg-cyan-500/15 px-3 py-2 text-right text-[11px] font-bold text-cyan-200 hover:bg-cyan-500/25"
                   >
-                    📄 تقرير PDF (تخصيص + توليد في الخادم)
+                    📄 استوديو التقارير المتقدم (PDF + تخصيص الأنماط)
                   </button>
+                  <div className="grid grid-cols-2 gap-1 border-b border-slate-800 bg-slate-950/60 p-2 text-[10px]">
+                    <a href={`/api/investigations/${id}/pir?format=html&reportMode=biographical`} target="_blank" rel="noreferrer" className="rounded-lg border border-violet-500/35 bg-violet-500/10 px-2 py-1 text-center font-bold text-violet-200 hover:border-violet-400">
+                      📖 نمط السِّيَر
+                    </a>
+                    <a href={`/api/investigations/${id}/pir?format=html&reportMode=chronological&order=asc`} target="_blank" rel="noreferrer" className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-2 py-1 text-center font-bold text-amber-200 hover:border-amber-400">
+                      ⏱ تسلسل زمني
+                    </a>
+                    <a href={`/api/investigations/${id}/pir?format=html&reportMode=discourse`} target="_blank" rel="noreferrer" className="rounded-lg border border-cyan-500/35 bg-cyan-500/10 px-2 py-1 text-center font-bold text-cyan-200 hover:border-cyan-400">
+                      💬 تحليل الخطاب
+                    </a>
+                    <a href={`/api/investigations/${id}/pir?format=html`} target="_blank" rel="noreferrer" className="rounded-lg border border-emerald-500/35 bg-emerald-500/10 px-2 py-1 text-center font-bold text-emerald-200 hover:border-emerald-400">
+                      📋 شامل قياسي
+                    </a>
+                  </div>
                   {pdfFiles.length > 0 && (
                     <div className="border-b border-slate-800 bg-slate-950/60 px-3 py-1.5">
-                      <div className="mb-1 text-[10px] font-bold text-slate-400">🗂 تقارير PDF محفوظة — جاهزة للتحميل في أي وقت</div>
+                      <div className="mb-1 text-[10px] font-bold text-slate-400">🗂 تقارير PDF محفوظة</div>
                       {pdfFiles.map((f) => (
                         <div key={f.id} className="flex items-center gap-1.5 py-0.5 text-[10px]">
                           <span className="mono text-cyan-300" dir="ltr" title={f.filename}>
@@ -795,41 +1046,36 @@ export default function InvestigationPage() {
                     </div>
                   )}
                   {[
-                    ["zip", "📦 ZIP كامل (JSON+CSV+MD+PIR+GraphML+وسائط)"],
+                    ["zip", "📦 حزمة ZIP الكاملة (بجميع أنماط التقارير)"],
                     ["json", "{ } JSON (مع الوسم واللقطة)"],
                     ["csv", "📊 CSV كيانات"],
                     ["md", "📝 تقرير Markdown موسوم"],
                     ["graphml", "🕸 GraphML (NetworkX/Gephi)"],
                   ].map(([f, l]) => (
-                    <a key={f} href={`/api/investigations/${id}/export?format=${f}`} className="block px-3 py-2 text-[11px] hover:bg-slate-800">
+                    <a key={f} href={`/api/investigations/${id}/export?format=${f}`} className="block px-3 py-1.5 text-[11px] hover:bg-slate-800/80">
                       {l}
                     </a>
                   ))}
-                  <a href={`/api/investigations/${id}/pir?format=html`} target="_blank" rel="noreferrer" className="block px-3 py-2 text-[11px] font-bold text-cyan-300 hover:bg-slate-800">
-                    📑 التقرير الرسمي الكامل (عرض) — كل البيانات والوسائط
+                  <a href={`/api/investigations/${id}/pir?format=html&autodownload=1`} target="_blank" rel="noreferrer" className="block px-3 py-1.5 text-[11px] hover:bg-slate-800/80">
+                    ⬇ تنزيل التقرير كملف HTML مستقل (صور مضمّنة)
                   </a>
-                  <a href={`/api/investigations/${id}/pir?format=html&autodownload=1`} target="_blank" rel="noreferrer" className="block px-3 py-2 text-[11px] hover:bg-slate-800">
-                    ⬇ تنزيل التقرير الرسمي كملف HTML مستقل (صور مضمّنة)
-                  </a>
-                  <a href={`/api/investigations/${id}/pir?format=brief`} target="_blank" rel="noreferrer" className="block px-3 py-2 text-[11px] hover:bg-slate-800">
-                    📄 ملخص مختصر قابل للطباعة
-                  </a>
-                  <a href={`/api/investigations/${id}/logs?format=ndjson`} className="block px-3 py-2 text-[11px] hover:bg-slate-800">
+                  <a href={`/api/investigations/${id}/logs?format=ndjson`} className="block px-3 py-1.5 text-[11px] hover:bg-slate-800/80">
                     🗄 أرشيف السجل الكامل NDJSON
                   </a>
                 </div>
               )}
             </div>
-            <button onClick={() => setDelOpen(true)} title="حذف (تأكيد بزر)" className="rounded-lg border border-slate-700 px-2.5 py-1.5 text-slate-400 hover:border-rose-500 hover:text-rose-300">
+            <button onClick={() => setDelOpen(true)} title="حذف (تأكيد بزر)" className="rounded-xl border border-slate-700 bg-slate-900/80 px-2.5 py-1.5 text-slate-400 hover:border-rose-500 hover:text-rose-300">
               🗑
             </button>
           </div>
         </div>
+
         {autoOff && (
           <div className="mt-2 flex flex-wrap items-center gap-2 rounded-xl border border-amber-600/40 bg-amber-500/5 px-3 py-2 text-[11px] text-amber-300">
             <span className="font-bold">🖐 الوضع اليدوي</span>
             <span className="text-amber-200/80">
-              {selected.length ? `${selected.length} عنصر محدّد — اضغط «⚙ تشغيل مهمة» في الشريط أعلاه واختر خدمة` : "حدّد عنصراً من الخريطة أو الجداول، ثم «⚙ تشغيل مهمة»."}
+              {selected.length ? `${selected.length} عنصر محدّد — اضغط «⚙ تشغيل» أو زر ⚡ على أي عنصر` : "اضغط على أي عنصر أو زر ⚡ لفتح الخيارات الفورية وتشغيل المهام."}
             </span>
             <button
               onClick={() => act("resume", { options: { autoRun: true } })}
@@ -844,57 +1090,77 @@ export default function InvestigationPage() {
             ⏳ {data.approvals!.length} طلب موافقة معلّق لهذا التحقيق: {data.approvals!.map((a) => `#${a.id} ${ACTION_LABELS[a.action as ActionId] ?? a.action} (${a.requestedBy})`).join(" · ")} — <Link href="/approvals" className="underline">طابور الموافقات</Link>
           </div>
         )}
-        <div className="mt-1"><StatusHelpLine s={status} /></div>
+
         <div className="mt-2 flex flex-wrap items-center gap-1.5">
           <Stat label="كيانات" value={visible.length} />
           <Stat label={`مثبتة ≥${verifiedThreshold}%`} value={visible.filter(isEntityConfirmed).length} tone="emerald" />
           <Stat label="روابط" value={data.edges.length} />
+          <Stat label="وسائط" value={images.length} tone="cyan" />
           <Stat label="نتائج" value={data.results.length} />
-          <Stat label="متبقٍ" value={pending} tone="cyan" />
+          {pending > 0 && <Stat label="متبقٍ" value={pending} tone="cyan" />}
           {running > 0 && <Stat label="قيد التنفيذ" value={running} tone="cyan" />}
           {errors > 0 && <Stat label="أخطاء" value={errors} tone="rose" />}
           {orphans.length > 0 && <Stat label="يتيمة" value={orphans.length} tone="amber" />}
-          {(data.counts?.leaf ?? 0) > 0 && <Stat label="حد العمق" value={data.counts!.leaf} />}
-          <span className="mr-auto text-[10px] text-slate-600">
-            عمق {inv.options?.maxDepth ?? "—"} · حد {inv.options?.maxEntities ?? "—"} · {(inv.options as { scope?: { focus?: string } })?.scope?.focus ?? "strict"} ·{" "}
+          <span className="mr-auto text-[10px] text-slate-500">
+            💡 تلميح: اضغط <b className="text-cyan-300">⚡</b> أو <b className="text-cyan-300">زر الفأرة الأيمن</b> على أي عنصر في أي مكان للإجراءات السريعة ·{" "}
             <button
               onClick={() => {
                 const o = prompt("نقل ملكية التحقيق إلى (JML — الانتقال):", inv.owner ?? "");
                 if (o && o.trim() && o !== inv.owner) void act("owner", { note: o.trim() });
               }}
               className="hover:text-cyan-300"
-              title="المالك — اضغط لنقل الملكية (يُسجَّل في الخط الزمني)"
+              title="المالك — اضغط لنقل الملكية"
             >
               👤 {inv.owner}
             </button>
           </span>
         </div>
+
         <ProgressStrip p={data.progress} depth={data.depth} live={isRunning} focus={(inv.options as { scope?: { focus?: string } })?.scope?.focus ?? "strict"} />
-        <nav className="mt-2 flex gap-1 overflow-x-auto scroll-thin">
-          {tabs.map(([k, ic, label, n]) => (
-            <button
-              key={k}
-              onClick={() => setTab(k)}
-              className={`flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs transition ${
-                tab === k ? "bg-cyan-500/15 text-cyan-300 ring-1 ring-cyan-500/40" : "text-slate-400 hover:bg-slate-900"
-              }`}
-            >
-              <span>{ic}</span>
-              {label}
-              <span className="mono rounded bg-slate-800 px-1.5 text-[10px] text-slate-400">{n}</span>
-            </button>
-          ))}
+
+        {/* شريط التبويبات التكتيكي المقطّع */}
+        <nav className="scroll-thin mt-2 flex gap-1 overflow-x-auto rounded-xl border border-slate-800/80 bg-slate-950/70 p-1">
+          {tabs.map(([k, ic, label, n]) => {
+            const active = tab === k;
+            return (
+              <button
+                key={k}
+                onClick={() => setTab(k)}
+                className={`flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-all ${
+                  active
+                    ? "bg-gradient-to-l from-emerald-500/20 to-cyan-500/20 text-cyan-200 shadow-[0_0_14px_-4px_rgba(6,182,212,0.45)] ring-1 ring-cyan-400/45"
+                    : "text-slate-400 hover:bg-slate-900/90 hover:text-slate-200"
+                }`}
+              >
+                <span>{ic}</span>
+                <span>{label}</span>
+                <span className={`mono rounded-md px-1.5 text-[10px] ${active ? "bg-cyan-500/20 text-cyan-200" : "bg-slate-900 text-slate-500"}`}>
+                  {n}
+                </span>
+              </button>
+            );
+          })}
         </nav>
       </header>
 
       {toast && (
-        <div className="fixed bottom-4 left-1/2 z-50 -translate-x-1/2 rounded-xl border border-cyan-700/50 bg-slate-900 px-4 py-2 text-sm text-cyan-200 shadow-xl">
+        <div className="nx-pop fixed bottom-5 left-1/2 z-[70] -translate-x-1/2 rounded-2xl border border-cyan-400/50 bg-slate-950/95 px-4 py-2.5 text-sm font-semibold text-cyan-200 shadow-2xl">
           {toast}
         </div>
       )}
-      {error && <div className="mb-2 rounded border border-amber-700/40 bg-amber-500/5 px-3 py-1.5 text-xs text-amber-300">⚠ انقطع التحديث: {error}</div>}
+      {error && <div className="mb-2 rounded-xl border border-amber-700/40 bg-amber-500/5 px-3 py-1.5 text-xs text-amber-300">⚠ انقطع التحديث: {error}</div>}
 
-      <div className={`grid gap-3 ${one && tab !== "results" ? "lg:grid-cols-[minmax(0,1fr)_360px]" : ""}`}>
+      <div
+        className={`grid gap-3 ${
+          splitGraph && tab !== "graph"
+            ? one && tab !== "results"
+              ? "xl:grid-cols-[minmax(0,1fr)_minmax(420px,44%)_340px]"
+              : "lg:grid-cols-[minmax(0,1fr)_minmax(440px,46%)]"
+            : one && tab !== "results"
+              ? "lg:grid-cols-[minmax(0,1fr)_370px]"
+              : ""
+        }`}
+      >
         <div className="min-w-0">
           {/* ---------- الخلاصة ---------- */}
           {tab === "summary" && (
@@ -925,22 +1191,30 @@ export default function InvestigationPage() {
                         {TYPE_ICONS[summary.target.type]} {summary.target.seed}
                       </div>
                       {[
-                        ["🪪 أسماء", summary.target.names],
-                        ["📍 مواقع", summary.target.locations],
-                        ["✉ بريد", summary.target.emails],
-                        ["☎ هواتف", summary.target.phones],
-                        ["₿ محافظ/Web3", summary.target.cryptos ?? []],
-                      ].map(([t, list]) => {
+                        ["🪪 أسماء", "name", summary.target.names],
+                        ["📍 مواقع", "location", summary.target.locations],
+                        ["✉ بريد", "email", summary.target.emails],
+                        ["☎ هواتف", "phone", summary.target.phones],
+                        ["₿ محافظ/Web3", "crypto", summary.target.cryptos ?? []],
+                      ].map(([t, fType, list]) => {
                         const l = list as { value: string; relevance: number }[];
                         return l.length ? (
                           <div key={t as string}>
                             <div className="text-[11px] text-slate-500">{t as string}</div>
-                            <div className="flex flex-wrap gap-1">
+                            <div className="flex flex-wrap gap-1.5">
                               {l.map((x) => (
-                                <span key={x.value} className="inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-950 px-2 py-0.5 text-xs">
+                                <button
+                                  key={x.value}
+                                  type="button"
+                                  onClick={(ev) => openQuickByValue(x.value, fType as string, ev)}
+                                  onContextMenu={(ev) => openQuickByValue(x.value, fType as string, ev)}
+                                  title="اضغط للخيارات السريعة (فحص، تتبع في الخريطة، تحقيق جديد، نسخ)"
+                                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700/90 bg-slate-950/90 px-2.5 py-1 text-xs transition hover:border-cyan-400 hover:bg-slate-900"
+                                >
                                   <span dir="auto">{x.value}</span>
                                   <RelBadge r={x.relevance} />
-                                </span>
+                                  <span className="text-[10px] text-cyan-400">⚡</span>
+                                </button>
                               ))}
                             </div>
                           </div>
@@ -1367,7 +1641,7 @@ export default function InvestigationPage() {
                       <div className="text-xs text-slate-500">لم تتأكد حسابات مرتبطة بعد.</div>
                     ) : (
                       <div className="scroll-thin overflow-x-auto">
-                        <table className="w-full min-w-[680px] table-auto border-collapse text-[11px]">
+                        <table className="w-full min-w-[740px] table-auto border-collapse text-[11px]">
                           <thead>
                             <tr className="border-b border-slate-800 text-slate-500">
                               <th className="p-1.5 text-right">المنصة</th>
@@ -1378,33 +1652,55 @@ export default function InvestigationPage() {
                               <th className="p-1.5">الإنشاء</th>
                               <th className="p-1.5 text-right">قرينة التأكيد</th>
                               <th className="p-1.5">الصلة</th>
+                              <th className="p-1.5 text-center">إجراءات</th>
                             </tr>
                           </thead>
                           <tbody>
-                            {confirmedPlatforms.map((p) => (
-                              <tr key={p.id} className="cursor-pointer border-b border-slate-900 hover:bg-slate-900/60" onClick={() => setSelected([p.id])}>
-                                <td className="p-1.5">
-                                  <span style={{ color: TYPE_COLORS[p.type] }}>{TYPE_ICONS[p.type]}</span> {p.platform}
-                                </td>
-                                <td className="mono p-1.5" dir="ltr">
-                                  {p.url ? (
-                                    <a href={p.url} target="_blank" rel="noreferrer noopener" onClick={(e) => e.stopPropagation()} className="text-cyan-300 hover:underline">
-                                      {p.handle.length > 36 ? `${p.handle.slice(0, 35)}…` : p.handle}
-                                    </a>
-                                  ) : (
-                                    p.handle
-                                  )}
-                                </td>
-                                <td className="p-1.5">{p.name || "—"}</td>
-                                <td className="mono p-1.5 text-center">{fmtNum(p.followers)}</td>
-                                <td className="mono p-1.5 text-center">{fmtNum(p.posts)}</td>
-                                <td className="p-1.5 text-center">{fmtTs(p.created, { time: false })}</td>
-                                <td className="p-1.5 text-[10px] text-emerald-300">{p.reasons?.length ? p.reasons.slice(0, 2).join(" + ") : "✓ هدف / ربط مباشر"}</td>
-                                <td className="p-1.5 text-center">
-                                  <RelBadge r={p.relevance} />
-                                </td>
-                              </tr>
-                            ))}
+                            {confirmedPlatforms.map((p) => {
+                              const th = thumbMap.get(p.id);
+                              return (
+                                <tr
+                                  key={p.id}
+                                  className="cursor-pointer border-b border-slate-900/90 transition hover:bg-slate-900/70"
+                                  onClick={() => setSelected([p.id])}
+                                  onContextMenu={(ev) => openQuickById(p.id, ev)}
+                                >
+                                  <td className="p-1.5">
+                                    <div className="flex items-center gap-2">
+                                      {th ? (
+                                        // eslint-disable-next-line @next/next/no-img-element
+                                        <img src={th} alt="" referrerPolicy="no-referrer" className="h-7 w-7 shrink-0 rounded-full border border-emerald-500/40 bg-slate-950 object-cover" />
+                                      ) : (
+                                        <span className="grid h-7 w-7 shrink-0 place-items-center rounded-full border border-slate-800 bg-slate-950 text-xs" style={{ color: TYPE_COLORS[p.type] }}>
+                                          {TYPE_ICONS[p.type]}
+                                        </span>
+                                      )}
+                                      <span className="font-semibold text-slate-200">{p.platform}</span>
+                                    </div>
+                                  </td>
+                                  <td className="mono p-1.5" dir="ltr">
+                                    {p.url ? (
+                                      <a href={p.url} target="_blank" rel="noreferrer noopener" onClick={(e) => e.stopPropagation()} className="text-cyan-300 hover:underline">
+                                        {p.handle.length > 36 ? `${p.handle.slice(0, 35)}…` : p.handle}
+                                      </a>
+                                    ) : (
+                                      p.handle
+                                    )}
+                                  </td>
+                                  <td className="p-1.5">{p.name || "—"}</td>
+                                  <td className="mono p-1.5 text-center">{fmtNum(p.followers)}</td>
+                                  <td className="mono p-1.5 text-center">{fmtNum(p.posts)}</td>
+                                  <td className="p-1.5 text-center">{fmtTs(p.created, { time: false })}</td>
+                                  <td className="p-1.5 text-[10px] text-emerald-300">{p.reasons?.length ? p.reasons.slice(0, 2).join(" + ") : "✓ هدف / ربط مباشر"}</td>
+                                  <td className="p-1.5 text-center">
+                                    <RelBadge r={p.relevance} />
+                                  </td>
+                                  <td className="p-1.5 text-center">
+                                    <QuickTriggerButton compact onClick={(ev) => openQuickById(p.id, ev)} />
+                                  </td>
+                                </tr>
+                              );
+                            })}
                           </tbody>
                         </table>
                       </div>
@@ -1427,17 +1723,26 @@ export default function InvestigationPage() {
                               <th className="p-1.5 text-right">القيمة</th>
                               <th className="p-1.5">الثقة</th>
                               <th className="p-1.5 text-right">المصدر</th>
+                              <th className="p-1.5 text-center">إجراءات</th>
                             </tr>
                           </thead>
                           <tbody>
                             {summary.unverified.map((u) => (
-                              <tr key={u.id} onClick={() => setSelected([u.id])} className="cursor-pointer border-b border-slate-900 hover:bg-slate-900/60">
+                              <tr
+                                key={u.id}
+                                onClick={() => setSelected([u.id])}
+                                onContextMenu={(ev) => openQuickById(u.id, ev)}
+                                className="cursor-pointer border-b border-slate-900 hover:bg-slate-900/60"
+                              >
                                 <td className="p-1.5">
                                   <span style={{ color: TYPE_COLORS[u.type] }}>{TYPE_ICONS[u.type]}</span> {TYPE_LABELS[u.type] ?? u.type}
                                 </td>
                                 <td className="mono max-w-[340px] truncate p-1.5" dir="ltr">{u.value}</td>
                                 <td className="p-1.5 text-center"><RelBadge r={u.relevance} /></td>
                                 <td className="mono p-1.5 text-slate-500">{u.source}</td>
+                                <td className="p-1.5 text-center">
+                                  <QuickTriggerButton compact onClick={(ev) => openQuickById(u.id, ev)} />
+                                </td>
                               </tr>
                             ))}
                           </tbody>
@@ -1459,13 +1764,17 @@ export default function InvestigationPage() {
                           <div
                             key={p.id}
                             onClick={() => setSelected([p.id])}
-                            className="cursor-pointer rounded-lg border border-slate-800 bg-slate-950/70 p-2 text-[11px] hover:border-amber-500/60"
+                            onContextMenu={(ev) => openQuickById(p.id, ev)}
+                            className="cursor-pointer rounded-xl border border-slate-800 bg-slate-950/70 p-2.5 text-[11px] transition hover:border-amber-500/60"
                           >
                             <div className="flex items-center justify-between gap-2">
                               <b>
                                 <span style={{ color: TYPE_COLORS[p.type] }}>{TYPE_ICONS[p.type]}</span> {p.platform}
                               </b>
-                              <RelBadge r={p.relevance} />
+                              <div className="flex items-center gap-1">
+                                <RelBadge r={p.relevance} />
+                                <QuickTriggerButton compact onClick={(ev) => openQuickById(p.id, ev)} />
+                              </div>
                             </div>
                             <div className="mono truncate text-cyan-300" dir="ltr">
                               {p.url ? (
@@ -1496,17 +1805,19 @@ export default function InvestigationPage() {
                   )}
                   {summary.friends.length > 0 && (
                     <Card title={`👥 الأصدقاء والمتفاعلون (${summary.friends.length})`}>
-                      <div className="flex flex-wrap gap-1">
+                      <div className="flex flex-wrap gap-1.5">
                         {summary.friends.slice(0, 40).map((f) => (
                           <button
                             key={f.id}
-                            onClick={() => setSelected([f.id])}
-                            className="mono inline-flex items-center gap-1 rounded-md border border-slate-700 bg-slate-950 px-2 py-0.5 text-[11px] hover:border-cyan-500"
+                            onClick={(ev) => openQuickById(f.id, ev)}
+                            onContextMenu={(ev) => openQuickById(f.id, ev)}
+                            className="mono inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-[11px] transition hover:border-cyan-500"
                             dir="ltr"
-                            title={f.relation}
+                            title={`${f.relation} — اضغط للإجراءات السريعة`}
                           >
                             {TYPE_ICONS[f.type]} {f.value}
                             <RelBadge r={f.relevance} />
+                            <span className="text-[10px] text-cyan-400">⚡</span>
                           </button>
                         ))}
                       </div>
@@ -1537,44 +1848,61 @@ export default function InvestigationPage() {
               <div className="py-10 text-center text-sm text-slate-500">جارٍ تحميل شبكة الصلات…</div>
             ))}
 
-          {/* ---------- الخريطة ---------- */}
+          {/* ---------- الخريطة التفاعلية بالصور المصغّرة ---------- */}
           {tab === "graph" && (
-            <div className="space-y-2">
+            <div className="space-y-2.5">
               <div className="flex flex-wrap items-center gap-2 text-xs">
-                <div className="flex overflow-hidden rounded-lg border border-slate-700">
-                  <button onClick={() => setMode("map")} className={`px-3 py-1 ${mode === "map" ? "bg-cyan-500/20 text-cyan-300" : "text-slate-400"}`}>
-                    🗺 خريطة
-                  </button>
-                  <button onClick={() => setMode("tree")} className={`px-3 py-1 ${mode === "tree" ? "bg-cyan-500/20 text-cyan-300" : "text-slate-400"}`}>
-                    🌳 شجرة
-                  </button>
-                </div>
-                <button onClick={() => setSelected(graphEnts.map((e) => e.id))} className="rounded-lg border border-slate-700 px-2 py-1 hover:border-cyan-500">
-                  تحديد الكل
+                <button onClick={() => setSelected(graphEnts.map((e) => e.id))} className="rounded-xl border border-slate-700 bg-slate-900/80 px-2.5 py-1 hover:border-cyan-500">
+                  ☑ تحديد الكل
                 </button>
-                <button onClick={() => setSelected([])} className="rounded-lg border border-slate-700 px-2 py-1 hover:border-cyan-500">
+                <button onClick={() => setSelected([])} className="rounded-xl border border-slate-700 bg-slate-900/80 px-2.5 py-1 hover:border-cyan-500">
                   مسح التحديد
                 </button>
-                <div className="mr-auto flex flex-wrap gap-2 text-[10px] text-slate-500">
+                <div className="mr-auto flex flex-wrap gap-1.5 text-[10px] text-slate-400">
                   {Object.entries(typeCounts)
                     .slice(0, 10)
                     .map(([t, n]) => (
-                      <span key={t}>
-                        <span style={{ color: TYPE_COLORS[t] }}>{TYPE_ICONS[t]}</span> {TYPE_LABELS[t]} {n}
-                      </span>
+                      <button
+                        key={t}
+                        type="button"
+                        onClick={() => {
+                          setTypeF(t);
+                          setTab("entities");
+                        }}
+                        className="rounded-lg border border-slate-800 bg-slate-900/70 px-2 py-0.5 hover:border-cyan-500/60"
+                        title="اضغط لعرض هذا النوع في الكيانات"
+                      >
+                        <span style={{ color: TYPE_COLORS[t] }}>{TYPE_ICONS[t]}</span> {TYPE_LABELS[t]} <b className="mono text-slate-200">{n}</b>
+                      </button>
                     ))}
                 </div>
               </div>
-              <Graph entities={graphEnts} edges={data.edges} selected={selected} onSelect={onSelect} mode={mode} height={620} />
+              <Graph
+                entities={graphEnts}
+                edges={data.edges}
+                selected={selected}
+                onSelect={onSelect}
+                mode={mode}
+                height={680}
+                verifiedThreshold={verifiedThreshold}
+                focusRequest={focusReq}
+                onQuickMenu={openQuick}
+                actions={quickActions}
+              />
             </div>
           )}
 
-          {/* ---------- الكيانات ---------- */}
+          {/* ---------- الكيانات (بطاقات بصرية بالصور المصغرة + جدول تفاعلي) ---------- */}
           {tab === "entities" && (
-            <div className="space-y-2">
+            <div className="space-y-2.5">
               <div className="flex flex-wrap items-center gap-2 text-xs">
-                <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="🔎 بحث…" className="w-48 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5" />
-                <select value={typeF} onChange={(e) => setTypeF(e.target.value)} className="rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5">
+                <input
+                  value={q}
+                  onChange={(e) => setQ(e.target.value)}
+                  placeholder="🔎 بحث في القيمة، الاسم، السيرة، الموقع…"
+                  className="w-56 rounded-xl border border-slate-700 bg-slate-950 px-3 py-1.5"
+                />
+                <select value={typeF} onChange={(e) => setTypeF(e.target.value)} className="rounded-xl border border-slate-700 bg-slate-950 px-2.5 py-1.5">
                   <option value="all">كل الأنواع</option>
                   {Object.keys(typeCounts).map((t) => (
                     <option key={t} value={t}>
@@ -1582,7 +1910,7 @@ export default function InvestigationPage() {
                     </option>
                   ))}
                 </select>
-                <select value={statusF} onChange={(e) => setStatusF(e.target.value)} className="rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5">
+                <select value={statusF} onChange={(e) => setStatusF(e.target.value)} className="rounded-xl border border-slate-700 bg-slate-950 px-2.5 py-1.5">
                   <option value="all">كل الحالات</option>
                   {["pending", "running", "done", "leaf", "skipped", "error"].map((s) => (
                     <option key={s} value={s}>
@@ -1590,8 +1918,8 @@ export default function InvestigationPage() {
                     </option>
                   ))}
                 </select>
-                <label className="flex items-center gap-1 rounded-lg border border-emerald-800/50 bg-emerald-500/5 px-2 py-1 text-emerald-300">
-                  <input type="checkbox" checked={onlyConfirmed} onChange={(e) => setOnlyConfirmed(e.target.checked)} className="accent-emerald-400" /> ✓ المثبتة فقط (≥ {verifiedThreshold}%)
+                <label className="flex items-center gap-1 rounded-xl border border-emerald-800/50 bg-emerald-500/5 px-2.5 py-1 text-emerald-300">
+                  <input type="checkbox" checked={onlyConfirmed} onChange={(e) => setOnlyConfirmed(e.target.checked)} className="accent-emerald-400" /> ✓ المثبتة (≥ {verifiedThreshold}%)
                 </label>
                 <label className="flex items-center gap-1 text-slate-400">
                   صلة ≥{" "}
@@ -1601,26 +1929,45 @@ export default function InvestigationPage() {
                     max={100}
                     value={minRel}
                     onChange={(e) => setMinRel(Number(e.target.value))}
-                    className="w-14 rounded border border-slate-700 bg-slate-950 px-1 py-1"
+                    className="w-14 rounded-lg border border-slate-700 bg-slate-950 px-1.5 py-1"
                   />
                 </label>
                 <label className="flex items-center gap-1 text-slate-400">
                   <input type="checkbox" checked={showIgnored} onChange={(e) => setShowIgnored(e.target.checked)} className="accent-cyan-400" /> المُهمَلة
                 </label>
-                <span className="mr-auto text-slate-500">
-                  {filtered.length} / {entities.length}
-                </span>
+                <div className="mr-auto flex items-center gap-2">
+                  <span className="mono text-slate-400">
+                    {filtered.length} / {entities.length}
+                  </span>
+                  <div className="flex overflow-hidden rounded-xl border border-slate-700 bg-slate-950">
+                    <button
+                      type="button"
+                      onClick={() => setEntityView("cards")}
+                      className={`px-2.5 py-1 font-semibold ${entityView === "cards" ? "bg-cyan-500/20 text-cyan-200" : "text-slate-400 hover:text-slate-200"}`}
+                    >
+                      ▦ بطاقات
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEntityView("table")}
+                      className={`px-2.5 py-1 font-semibold ${entityView === "table" ? "bg-cyan-500/20 text-cyan-200" : "text-slate-400 hover:text-slate-200"}`}
+                    >
+                      ☰ جدول
+                    </button>
+                  </div>
+                </div>
               </div>
-              <div className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-800 bg-slate-900/30 p-2 text-xs">
+
+              <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-slate-800 bg-slate-900/35 p-2.5 text-xs">
                 <textarea
                   value={addText}
                   onChange={(e) => setAddText(e.target.value)}
                   rows={1}
                   dir="auto"
                   placeholder="➕ إضافة عناصر يدوياً (سطر لكل عنصر)"
-                  className="mono min-w-[200px] flex-1 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5"
+                  className="mono min-w-[200px] flex-1 rounded-xl border border-slate-700 bg-slate-950 px-2.5 py-1.5"
                 />
-                <select value={addType} onChange={(e) => setAddType(e.target.value)} className="rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5">
+                <select value={addType} onChange={(e) => setAddType(e.target.value)} className="rounded-xl border border-slate-700 bg-slate-950 px-2.5 py-1.5">
                   <option value="auto">تلقائي</option>
                   {ENTITY_TYPES.map((t) => (
                     <option key={t} value={t}>
@@ -1628,106 +1975,200 @@ export default function InvestigationPage() {
                     </option>
                   ))}
                 </select>
-                <button onClick={previewAdd} disabled={!addText.trim()} className="rounded-lg bg-cyan-500 px-3 py-1.5 font-bold text-slate-950 disabled:opacity-40" title="معاينة الفرز والوحدات قبل الإضافة">
+                <button onClick={previewAdd} disabled={!addText.trim()} className="rounded-xl bg-cyan-400 px-3 py-1.5 font-black text-slate-950 disabled:opacity-40" title="معاينة الفرز والوحدات قبل الإضافة">
                   معاينة ثم إضافة
                 </button>
               </div>
-              {selected.length > 0 && (
-                <div className="flex flex-wrap items-center gap-2 rounded-xl border border-cyan-800/40 bg-cyan-500/5 p-2 text-xs">
-                  <b className="text-cyan-300">{selected.length} محدد</b>
-                  <button onClick={() => setShowRun(true)} className="rounded border border-cyan-700 px-2 py-1 text-cyan-300 hover:bg-cyan-500/10">
-                    ⚙ تشغيل مهمة
-                  </button>
-                  <button onClick={() => entAct("ignore", selected, { ignored: true }).then(() => setSelected([]))} className="rounded border border-slate-700 px-2 py-1 hover:border-amber-500">
-                    🚫 إهمال
-                  </button>
-                  <button onClick={() => retry("transient", selected)} className="rounded border border-slate-700 px-2 py-1 hover:border-cyan-500" title="إعادة الأخطاء المؤقتة لهذه العناصر">
-                    ↻ إعادة المؤقتات
-                  </button>
-                  <button onClick={() => setDelBranch(selected)} className="rounded border border-slate-700 px-2 py-1 hover:border-rose-500" title="حذف العناصر المحددة مع كل ما نتج عنها (فروعها ونتائجها وروابطها) — بوابة موافقة">
-                    🗑 حذف مع الفروع
-                  </button>
-                  <button onClick={() => setSelected([])} className="mr-auto text-slate-500 hover:text-slate-300">
-                    إلغاء التحديد
-                  </button>
-                </div>
-              )}
-              <div className="scroll-thin overflow-x-auto rounded-xl border border-slate-800">
-                <table className="w-full min-w-[760px] table-auto border-collapse text-[11px]">
-                  <thead className="bg-slate-900/70 text-slate-500">
-                    <tr>
-                      <th className="w-8 p-1.5">
-                        <input
-                          type="checkbox"
-                          className="accent-cyan-400"
-                          checked={filtered.length > 0 && filtered.every((e) => selected.includes(e.id))}
-                          onChange={(e) => setSelected(e.target.checked ? filtered.map((x) => x.id) : [])}
-                        />
-                      </th>
-                      <th className="p-1.5 text-right">النوع</th>
-                      <th className="p-1.5 text-right">القيمة</th>
-                      <th className="p-1.5">التحقق</th>
-                      <th className="p-1.5">الصلة</th>
-                      <th className="p-1.5">عمق</th>
-                      <th className="p-1.5">الحالة</th>
-                      <th className="p-1.5 text-right">المصدر</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {filtered.slice(0, 500).map((e) => {
+
+              {entityView === "cards" ? (
+                !filtered.length ? (
+                  <div className="rounded-2xl border border-dashed border-slate-800 p-10 text-center text-sm text-slate-500">لا عناصر مطابقة</div>
+                ) : (
+                  <div className="grid gap-2.5 sm:grid-cols-2 xl:grid-cols-3">
+                    {filtered.slice(0, 240).map((e) => {
                       const confirmed = isEntityConfirmed(e);
+                      const th = thumbMap.get(e.id);
+                      const isSel = selected.includes(e.id);
                       return (
-                        <tr
+                        <div
                           key={e.id}
                           onClick={() => toggleSel(e.id)}
-                          className={`cursor-pointer border-t border-slate-900 hover:bg-slate-900/60 ${selected.includes(e.id) ? "bg-cyan-500/10" : ""} ${e.ignored ? "opacity-40" : ""}`}
+                          onContextMenu={(ev) => openQuickMouse(e, ev)}
+                          className={`nexus-card-interactive cursor-pointer rounded-2xl p-3 text-xs ${
+                            isSel ? "border-cyan-400 bg-cyan-500/10 ring-1 ring-cyan-400/40" : ""
+                          } ${e.ignored ? "opacity-45" : ""}`}
                         >
-                          <td className="p-1.5 text-center">
-                            <input type="checkbox" className="accent-cyan-400" readOnly checked={selected.includes(e.id)} />
-                          </td>
-                          <td className="whitespace-nowrap p-1.5">
-                            <span style={{ color: TYPE_COLORS[e.type] }}>{TYPE_ICONS[e.type]}</span> {TYPE_LABELS[e.type]}
-                          </td>
-                          <td className="mono max-w-[340px] truncate p-1.5" dir="ltr" title={e.value}>
-                            {e.label && e.label.length < 40 ? <span className="mr-1 text-slate-500">{e.label} ·</span> : null}
-                            <ValueLink type={e.type} value={e.value} />
-                          </td>
-                          <td className="p-1.5 text-center">
-                            {confirmed ? (
-                              <span className="rounded bg-emerald-500/10 px-1.5 py-0.5 text-[10px] text-emerald-300 ring-1 ring-emerald-600/30">✓ مثبت</span>
-                            ) : e.data?.suggested_by_platform ? (
-                              <span className="text-[10px] text-amber-300" title={HELP.suggested}>💡 اقتراح منصة</span>
-                            ) : e.data?.origin === "friend" ? (
-                              <span className="text-[10px] text-violet-300">🔗 صلة شبكية</span>
-                            ) : ACCOUNT_TYPES.has(e.type) ? (
-                              <span className="rounded bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-300 ring-1 ring-amber-600/30">غير مثبت</span>
+                          <div className="flex items-start gap-2.5">
+                            {th ? (
+                              // eslint-disable-next-line @next/next/no-img-element
+                              <img
+                                src={th}
+                                alt=""
+                                referrerPolicy="no-referrer"
+                                loading="lazy"
+                                onClick={(ev) => {
+                                  ev.stopPropagation();
+                                  setLightboxEnt(e);
+                                }}
+                                className="h-11 w-11 shrink-0 rounded-xl border border-cyan-500/35 bg-slate-950 object-cover transition hover:scale-105"
+                              />
                             ) : (
-                              <span className="text-[10px] text-slate-500">غير مثبت</span>
+                              <div
+                                className="grid h-11 w-11 shrink-0 place-items-center rounded-xl border border-slate-800 bg-slate-950 text-base"
+                                style={{ color: TYPE_COLORS[e.type] }}
+                              >
+                                {TYPE_ICONS[e.type]}
+                              </div>
                             )}
-                          </td>
-                          <td className="p-1.5 text-center">
-                            <RelBadge r={rel(e)} />
-                          </td>
-                          <td className="mono p-1.5 text-center text-slate-500">{e.depth}</td>
-                          <td className="p-1.5 text-center">
-                            <StatusBadge s={e.ignored ? "ignored" : e.status} size="sm" />
-                          </td>
-                          <td className="mono p-1.5 text-slate-500" dir="ltr">
-                            {e.sourceModule}
-                          </td>
-                        </tr>
+
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center justify-between gap-1 text-[10px] text-slate-400">
+                                <span>
+                                  {TYPE_LABELS[e.type]} · عمق {e.depth}
+                                </span>
+                                <div className="flex items-center gap-1">
+                                  <RelBadge r={rel(e)} />
+                                  <QuickTriggerButton compact onClick={(ev) => openQuickMouse(e, ev)} />
+                                </div>
+                              </div>
+                              <div className="mono mt-0.5 truncate font-bold text-slate-100" dir="ltr" title={e.value}>
+                                <ValueLink type={e.type} value={e.value} />
+                              </div>
+                              {e.label && e.label !== e.value && <div className="truncate text-[11px] text-slate-400">{e.label}</div>}
+                            </div>
+                          </div>
+
+                          <div className="mt-2.5 flex flex-wrap items-center justify-between gap-1.5 border-t border-slate-800/80 pt-2 text-[10px]">
+                            <div className="flex items-center gap-1.5">
+                              {confirmed ? (
+                                <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-semibold text-emerald-300">✓ مثبت</span>
+                              ) : (
+                                <span className="rounded bg-slate-800 px-1.5 py-0.5 text-slate-400">غير مثبت</span>
+                              )}
+                              <StatusBadge s={e.ignored ? "ignored" : e.status} size="sm" />
+                            </div>
+                            <div className="flex items-center gap-1" onClick={(ev) => ev.stopPropagation()}>
+                              <button
+                                type="button"
+                                onClick={() => quickActions.onInspect(e)}
+                                className="rounded-md border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-slate-200 hover:border-cyan-400"
+                                title="الفحص العميق"
+                              >
+                                🔍
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => quickActions.onRunModules(e)}
+                                className="rounded-md border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-emerald-300 hover:border-emerald-400"
+                                title="تشغيل وحدات"
+                              >
+                                ⚙
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => quickActions.onFocusGraph(e)}
+                                className="rounded-md border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-cyan-300 hover:border-cyan-400"
+                                title="تتبع في الخريطة"
+                              >
+                                🗺
+                              </button>
+                            </div>
+                          </div>
+                        </div>
                       );
                     })}
-                    {!filtered.length && (
+                  </div>
+                )
+              ) : (
+                <div className="scroll-thin overflow-x-auto rounded-2xl border border-slate-800">
+                  <table className="w-full min-w-[820px] table-auto border-collapse text-[11px]">
+                    <thead className="bg-slate-900/80 text-slate-400">
                       <tr>
-                        <td colSpan={8} className="p-6 text-center text-slate-600">
-                          لا عناصر مطابقة
-                        </td>
+                        <th className="w-8 p-1.5">
+                          <input
+                            type="checkbox"
+                            className="accent-cyan-400"
+                            checked={filtered.length > 0 && filtered.every((e) => selected.includes(e.id))}
+                            onChange={(e) => setSelected(e.target.checked ? filtered.map((x) => x.id) : [])}
+                          />
+                        </th>
+                        <th className="p-1.5 text-right">النوع</th>
+                        <th className="p-1.5 text-right">القيمة</th>
+                        <th className="p-1.5">التحقق</th>
+                        <th className="p-1.5">الصلة</th>
+                        <th className="p-1.5">عمق</th>
+                        <th className="p-1.5">الحالة</th>
+                        <th className="p-1.5 text-right">المصدر</th>
+                        <th className="p-1.5 text-center">إجراءات</th>
                       </tr>
-                    )}
-                  </tbody>
-                </table>
-              </div>
+                    </thead>
+                    <tbody>
+                      {filtered.slice(0, 500).map((e) => {
+                        const confirmed = isEntityConfirmed(e);
+                        const th = thumbMap.get(e.id);
+                        return (
+                          <tr
+                            key={e.id}
+                            onClick={() => toggleSel(e.id)}
+                            onContextMenu={(ev) => openQuickMouse(e, ev)}
+                            className={`cursor-pointer border-t border-slate-900 hover:bg-slate-900/60 ${selected.includes(e.id) ? "bg-cyan-500/10" : ""} ${e.ignored ? "opacity-40" : ""}`}
+                          >
+                            <td className="p-1.5 text-center">
+                              <input type="checkbox" className="accent-cyan-400" readOnly checked={selected.includes(e.id)} />
+                            </td>
+                            <td className="whitespace-nowrap p-1.5">
+                              <div className="flex items-center gap-1.5">
+                                {th ? (
+                                  // eslint-disable-next-line @next/next/no-img-element
+                                  <img src={th} alt="" referrerPolicy="no-referrer" className="h-6 w-6 shrink-0 rounded-full object-cover" />
+                                ) : (
+                                  <span style={{ color: TYPE_COLORS[e.type] }}>{TYPE_ICONS[e.type]}</span>
+                                )}
+                                <span>{TYPE_LABELS[e.type]}</span>
+                              </div>
+                            </td>
+                            <td className="mono max-w-[340px] truncate p-1.5" dir="ltr" title={e.value}>
+                              {e.label && e.label.length < 40 ? <span className="mr-1 text-slate-500">{e.label} ·</span> : null}
+                              <ValueLink type={e.type} value={e.value} />
+                            </td>
+                            <td className="p-1.5 text-center">
+                              {confirmed ? (
+                                <span className="rounded bg-emerald-500/10 px-1.5 py-0.5 text-[10px] text-emerald-300 ring-1 ring-emerald-600/30">✓ مثبت</span>
+                              ) : e.data?.suggested_by_platform ? (
+                                <span className="text-[10px] text-amber-300" title={HELP.suggested}>💡 اقتراح منصة</span>
+                              ) : e.data?.origin === "friend" ? (
+                                <span className="text-[10px] text-violet-300">🔗 صلة شبكية</span>
+                              ) : (
+                                <span className="text-[10px] text-slate-500">غير مثبت</span>
+                              )}
+                            </td>
+                            <td className="p-1.5 text-center">
+                              <RelBadge r={rel(e)} />
+                            </td>
+                            <td className="mono p-1.5 text-center text-slate-500">{e.depth}</td>
+                            <td className="p-1.5 text-center">
+                              <StatusBadge s={e.ignored ? "ignored" : e.status} size="sm" />
+                            </td>
+                            <td className="mono p-1.5 text-slate-500" dir="ltr">
+                              {e.sourceModule}
+                            </td>
+                            <td className="p-1.5 text-center">
+                              <QuickTriggerButton compact onClick={(ev) => openQuickMouse(e, ev)} />
+                            </td>
+                          </tr>
+                        );
+                      })}
+                      {!filtered.length && (
+                        <tr>
+                          <td colSpan={9} className="p-6 text-center text-slate-600">
+                            لا عناصر مطابقة
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </div>
           )}
 
@@ -1779,53 +2220,124 @@ export default function InvestigationPage() {
             </div>
           )}
 
-          {/* ---------- الوسائط ---------- */}
+          {/* ---------- معرض واستوديو الوسائط الجنائي ---------- */}
           {tab === "media" && (
-            <div className="space-y-2">
+            <div className="space-y-3">
               {images.length > 0 && (
-                <div className="flex items-center gap-2 text-xs text-slate-400">
-                  <span>{images.length} وسيط (نفس رقم الخلاصة)</span>
-                  <a href={`/api/investigations/${id}/export?format=media`} className="rounded-lg border border-slate-700 px-2.5 py-1 hover:border-cyan-400">
-                    📦 تحميل مجمّع (ZIP + manifest)
-                  </a>
+                <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-slate-800 bg-slate-900/45 p-2.5 text-xs">
+                  <div className="flex flex-wrap items-center gap-1">
+                    {(
+                      [
+                        ["all", `الكل (${images.length})`],
+                        ["avatar", "👤 صور الحسابات"],
+                        ["post", "📝 صور المنشورات"],
+                        ["faces", "🧑 وجوه وبصمات"],
+                      ] as const
+                    ).map(([mf, lbl]) => (
+                      <button
+                        key={mf}
+                        type="button"
+                        onClick={() => setMediaFilter(mf)}
+                        className={`rounded-xl border px-2.5 py-1 font-semibold transition ${
+                          mediaFilter === mf
+                            ? "border-cyan-400/60 bg-cyan-500/20 text-cyan-200"
+                            : "border-slate-800 bg-slate-950 text-slate-400 hover:text-slate-200"
+                        }`}
+                      >
+                        {lbl}
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="mr-auto flex items-center gap-2">
+                    <div className="flex overflow-hidden rounded-xl border border-slate-700 bg-slate-950 text-[11px]">
+                      {(
+                        [
+                          ["lg", "كبير"],
+                          ["md", "متوسط"],
+                          ["sm", "مدمج"],
+                        ] as const
+                      ).map(([sz, lbl]) => (
+                        <button
+                          key={sz}
+                          type="button"
+                          onClick={() => setMediaSize(sz)}
+                          className={`px-2 py-1 ${mediaSize === sz ? "bg-cyan-500/20 text-cyan-200" : "text-slate-400"}`}
+                        >
+                          {lbl}
+                        </button>
+                      ))}
+                    </div>
+                    <a href={`/api/investigations/${id}/export?format=media`} className="rounded-xl border border-slate-700 bg-slate-950 px-2.5 py-1 text-cyan-300 hover:border-cyan-400">
+                      📦 تحميل ZIP
+                    </a>
+                  </div>
                 </div>
               )}
-              {!images.length ? (
-                <div className="rounded-xl border border-dashed border-slate-800 p-10 text-center text-sm text-slate-500">لا وسائط بعد — فعّل «وسائط» في نطاق الجمع.</div>
+              {!filteredImages.length ? (
+                <div className="rounded-2xl border border-dashed border-slate-800 p-10 text-center text-sm text-slate-500">
+                  {images.length ? "لا وسائط تطابق هذا الفلتر." : "لا وسائط بعد — فعّل «وسائط» في نطاق الجمع."}
+                </div>
               ) : (
-                <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5">
-                  {images.map((e) => (
-                    <div key={e.id} className={`group overflow-hidden rounded-xl border bg-slate-900/50 ${selected.includes(e.id) ? "border-cyan-500" : "border-slate-800"}`}>
-                      <a href={e.value} target="_blank" rel="noreferrer noopener" className="block aspect-square bg-slate-950">
+                <div
+                  className={`grid gap-2.5 ${
+                    mediaSize === "lg"
+                      ? "grid-cols-1 sm:grid-cols-2 md:grid-cols-3"
+                      : mediaSize === "sm"
+                        ? "grid-cols-3 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-7"
+                        : "grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5"
+                  }`}
+                >
+                  {filteredImages.map((e) => (
+                    <div
+                      key={e.id}
+                      onContextMenu={(ev) => openQuickMouse(e, ev)}
+                      className={`nexus-card-interactive group relative overflow-hidden rounded-2xl ${
+                        selected.includes(e.id) ? "border-cyan-400 ring-1 ring-cyan-400/50" : ""
+                      }`}
+                    >
+                      <div
+                        onClick={() => setLightboxEnt(e)}
+                        className="relative aspect-square cursor-pointer overflow-hidden bg-slate-950"
+                        title="اضغط لفتح الصورة في استوديو الوسائط التفاعلي"
+                      >
                         {/* eslint-disable-next-line @next/next/no-img-element */}
                         <img
                           src={e.value}
                           alt={e.label ?? "image"}
                           loading="lazy"
                           referrerPolicy="no-referrer"
-                          className="h-full w-full object-cover"
+                          className="h-full w-full object-cover transition duration-300 group-hover:scale-105"
                           onError={(ev) => {
                             (ev.currentTarget as HTMLImageElement).style.opacity = "0.15";
                           }}
                         />
-                      </a>
-                      <div className="space-y-1 p-1.5 text-[10px]">
-                        <div className="flex items-center justify-between">
-                          <span className="truncate text-slate-400">{e.label ?? "صورة"}</span>
+                        <div className="absolute left-1.5 top-1.5" onClick={(ev) => ev.stopPropagation()}>
+                          <QuickTriggerButton compact onClick={(ev) => openQuickMouse(e, ev)} />
+                        </div>
+                        {e.data?.kind === "avatar" && (
+                          <span className="absolute right-1.5 top-1.5 rounded-md bg-slate-950/85 px-1.5 py-0.5 text-[9px] font-bold text-emerald-300 ring-1 ring-emerald-500/40">
+                            👤 صورة حساب
+                          </span>
+                        )}
+                      </div>
+                      <div className="space-y-1.5 p-2 text-[10px]">
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="truncate font-semibold text-slate-300">{e.label ?? "صورة"}</span>
                           <RelBadge r={rel(e)} />
                         </div>
                         <div className="flex flex-wrap gap-1">
-                          <button onClick={() => setSelected([e.id])} className="rounded border border-slate-700 px-1.5 py-0.5 hover:border-cyan-500">
-                            تفاصيل
+                          <button onClick={() => setFaceModalUrl(e.value)} className="rounded-md border border-emerald-500/40 bg-emerald-500/10 px-1.5 py-0.5 font-bold text-emerald-200 hover:border-emerald-400">
+                            🧑 128D
                           </button>
-                          <button onClick={() => analyzeImage(e)} className="rounded border border-slate-700 px-1.5 py-0.5 hover:border-violet-500">
-                            🔬 EXIF/dHash
+                          <button onClick={() => analyzeImage(e)} className="rounded-md border border-slate-700 px-1.5 py-0.5 hover:border-violet-500">
+                            🔬 EXIF
                           </button>
-                          <button onClick={() => findSimilarImages(e.value)} className="rounded border border-slate-700 px-1.5 py-0.5 hover:border-emerald-500">
-                            🔍 مطابقات
+                          <button onClick={() => findSimilarImages(e.value)} className="rounded-md border border-slate-700 px-1.5 py-0.5 hover:border-emerald-500">
+                            🔎 مطابقات
                           </button>
-                          <button onClick={() => showProvenance(e.value)} className="rounded border border-slate-700 px-1.5 py-0.5 hover:border-amber-500">
-                            من أين؟
+                          <button onClick={() => showProvenance(e.value)} className="rounded-md border border-slate-700 px-1.5 py-0.5 hover:border-amber-500">
+                            🧭 مصدر
                           </button>
                         </div>
                       </div>
@@ -1857,12 +2369,30 @@ export default function InvestigationPage() {
           {tab === "settings" && <ConfigSnapshotPanel inv={inv} />}
         </div>
 
-        {/* ---------- لوحة تفاصيل الكيان ---------- */}
+        {/* ---------- اللوحة التفاعلية للخريطة في وضع الشاشة المقسومة ---------- */}
+        {splitGraph && tab !== "graph" && (
+          <div className="min-w-0 lg:sticky lg:top-[155px] lg:h-fit">
+            <Graph
+              entities={graphEnts}
+              edges={data.edges}
+              selected={selected}
+              onSelect={onSelect}
+              mode={mode}
+              height={660}
+              verifiedThreshold={verifiedThreshold}
+              focusRequest={focusReq}
+              onQuickMenu={openQuick}
+              actions={quickActions}
+            />
+          </div>
+        )}
+
+        {/* ---------- لوحة تفاصيل الكيان الجانبية ---------- */}
         {one && tab !== "results" && (
-          <aside className="scroll-thin h-fit max-h-[calc(100vh-150px)] space-y-2 overflow-auto rounded-xl border border-slate-800 bg-slate-900/50 p-3 text-xs lg:sticky lg:top-[150px]">
+          <aside className="nx-slide nexus-glass scroll-thin h-fit max-h-[calc(100vh-155px)] space-y-2.5 overflow-auto rounded-2xl p-3 text-xs lg:sticky lg:top-[155px]">
             <div className="flex items-start justify-between gap-2">
               <div className="min-w-0">
-                <div className="text-[10px] text-slate-500">
+                <div className="text-[10px] text-slate-400">
                   <span style={{ color: TYPE_COLORS[one.type] }}>{TYPE_ICONS[one.type]}</span> {TYPE_LABELS[one.type]} · عمق {one.depth} · {one.sourceModule}
                 </div>
                 <div className="mono mt-1 break-all text-sm font-bold" dir="ltr">
@@ -1870,9 +2400,20 @@ export default function InvestigationPage() {
                 </div>
                 {one.label && <div className="text-slate-400">{one.label}</div>}
               </div>
-              <button onClick={() => setSelected([])} className="rounded border border-slate-700 px-1.5 text-slate-500 hover:border-rose-400">
-                ✕
-              </button>
+              <div className="flex shrink-0 items-center gap-1">
+                <QuickTriggerButton compact onClick={(ev) => openQuickMouse(one, ev)} />
+                <button
+                  type="button"
+                  onClick={() => setInspectModalEnt(one)}
+                  title="فتح في نافذة فحص موسّعة"
+                  className="rounded-lg border border-slate-700 px-1.5 py-0.5 text-slate-300 hover:border-cyan-400"
+                >
+                  ⛶
+                </button>
+                <button onClick={() => setSelected([])} className="rounded-lg border border-slate-700 px-1.5 py-0.5 text-slate-400 hover:border-rose-400">
+                  ✕
+                </button>
+              </div>
             </div>
             {one.type === "image" && (
               // eslint-disable-next-line @next/next/no-img-element
@@ -2016,16 +2557,165 @@ export default function InvestigationPage() {
         )}
       </div>
 
-      {selected.length > 1 && tab !== "entities" && (
-        <div className="fixed bottom-4 right-4 z-40 flex items-center gap-2 rounded-xl border border-cyan-700/50 bg-slate-900 px-3 py-2 text-xs shadow-xl">
-          <b className="text-cyan-300">{selected.length} محدد</b>
-          <button onClick={() => setShowRun(true)} className="rounded bg-cyan-500 px-2 py-1 font-bold text-slate-950">
-            ⚙ تشغيل مهمة
+      {selected.length > 1 && (
+        <div className="nx-pop nexus-hud fixed bottom-4 left-1/2 z-40 flex -translate-x-1/2 flex-wrap items-center gap-2 rounded-2xl border border-cyan-400/50 px-4 py-2.5 text-xs shadow-2xl">
+          <b className="text-cyan-300">☑ {selected.length} عنصر محدّد</b>
+          <button onClick={() => setShowRun(true)} className="rounded-xl bg-cyan-400 px-3 py-1 font-black text-slate-950 hover:brightness-110">
+            ⚙ تشغيل وحدات
           </button>
-          <button onClick={() => setSelected([])} className="text-slate-400">
-            ✕
+          <button onClick={() => entAct("ignore", selected, { ignored: true }).then(() => setSelected([]))} className="rounded-xl border border-slate-700 bg-slate-900 px-2.5 py-1 hover:border-amber-400">
+            🚫 إهمال
+          </button>
+          <button onClick={() => retry("transient", selected)} className="rounded-xl border border-slate-700 bg-slate-900 px-2.5 py-1 hover:border-cyan-400">
+            ↻ إعادة المؤقتات
+          </button>
+          <button onClick={() => setDelBranch(selected)} className="rounded-xl border border-rose-800/60 bg-rose-950/30 px-2.5 py-1 text-rose-300 hover:border-rose-500">
+            🗑 حذف الفروع
+          </button>
+          <button onClick={() => setSelected([])} className="rounded-lg px-2 py-1 text-slate-400 hover:text-slate-100">
+            ✕ إلغاء
           </button>
         </div>
+      )}
+
+      {/* النوافذ السريعة الفورية (Quick-Action Popover) + استوديو الوسائط الجنائي + نافذة الفحص العميق المنبثقة */}
+      <EntityQuickPopover
+        state={quickMenu}
+        onClose={() => setQuickMenu(null)}
+        actions={quickActions}
+        verifiedThreshold={verifiedThreshold}
+      />
+
+      <MediaLightboxModal
+        items={images}
+        activeEntity={lightboxEnt}
+        thumbMap={thumbMap}
+        onSelectEntity={(e) => setLightboxEnt(e)}
+        onClose={() => setLightboxEnt(null)}
+        actions={quickActions}
+      />
+
+      {inspectModalEnt && (
+        <Modal wide onClose={() => setInspectModalEnt(null)}>
+          <div className="space-y-3 text-xs">
+            <div className="flex items-start justify-between gap-3 border-b border-slate-800 pb-3">
+              <div className="flex min-w-0 items-center gap-3">
+                {thumbMap.get(inspectModalEnt.id) ? (
+                  // eslint-disable-next-line @next/next/no-img-element
+                  <img
+                    src={thumbMap.get(inspectModalEnt.id)}
+                    alt=""
+                    referrerPolicy="no-referrer"
+                    onClick={() => {
+                      const target = inspectModalEnt;
+                      setInspectModalEnt(null);
+                      setLightboxEnt(target);
+                    }}
+                    className="h-16 w-16 shrink-0 cursor-pointer rounded-2xl border border-cyan-400/40 bg-slate-950 object-cover"
+                  />
+                ) : (
+                  <div
+                    className="grid h-16 w-16 shrink-0 place-items-center rounded-2xl border border-slate-700 bg-slate-950 text-2xl"
+                    style={{ color: TYPE_COLORS[inspectModalEnt.type] }}
+                  >
+                    {TYPE_ICONS[inspectModalEnt.type]}
+                  </div>
+                )}
+                <div className="min-w-0">
+                  <div className="text-[11px] text-slate-400">
+                    {TYPE_LABELS[inspectModalEnt.type] ?? inspectModalEnt.type} · عمق {inspectModalEnt.depth} · المصدر: <span className="mono text-cyan-300">{inspectModalEnt.sourceModule}</span>
+                  </div>
+                  <div className="mono mt-0.5 break-all text-base font-black text-slate-100" dir="ltr">
+                    <ValueLink type={inspectModalEnt.type} value={inspectModalEnt.value} />
+                  </div>
+                  <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                    <StatusBadge s={inspectModalEnt.ignored ? "ignored" : inspectModalEnt.status} />
+                    <RelBadge r={rel(inspectModalEnt)} />
+                    <CopyButton text={inspectModalEnt.value} />
+                  </div>
+                </div>
+              </div>
+              <button onClick={() => setInspectModalEnt(null)} className="rounded-xl border border-slate-700 px-2.5 py-1 text-slate-400 hover:border-rose-400 hover:text-rose-200">
+                ✕ إغلاق
+              </button>
+            </div>
+
+            {/* شريط إجراءات فورية أعلى النافذة */}
+            <div className="flex flex-wrap gap-1.5">
+              {inspectModalEnt.id > 0 && (
+                <button
+                  onClick={() => {
+                    setSelected([inspectModalEnt.id]);
+                    setInspectModalEnt(null);
+                    setShowRun(true);
+                  }}
+                  className="rounded-xl bg-cyan-400 px-3 py-1.5 font-black text-slate-950 hover:brightness-110"
+                >
+                  ⚙ تشغيل مهام استخباراتية
+                </button>
+              )}
+              {inspectModalEnt.id > 0 && (
+                <button
+                  onClick={() => {
+                    const target = inspectModalEnt;
+                    setInspectModalEnt(null);
+                    quickActions.onFocusGraph(target);
+                  }}
+                  className="rounded-xl border border-cyan-500/40 bg-cyan-500/12 px-3 py-1.5 font-bold text-cyan-200 hover:border-cyan-400"
+                >
+                  🗺 تتبّع في الخريطة
+                </button>
+              )}
+              {(inspectModalEnt.type === "image" || thumbMap.has(inspectModalEnt.id)) && (
+                <button
+                  onClick={() => {
+                    const u = inspectModalEnt.type === "image" ? inspectModalEnt.value : thumbMap.get(inspectModalEnt.id)!;
+                    setInspectModalEnt(null);
+                    setFaceModalUrl(u);
+                  }}
+                  className="rounded-xl border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 font-bold text-emerald-200 hover:border-emerald-400"
+                >
+                  🧑 بصمة الوجه 128D
+                </button>
+              )}
+              <button
+                onClick={() => {
+                  const v = inspectModalEnt.value;
+                  setInspectModalEnt(null);
+                  quickActions.onNewInvestigation(v);
+                }}
+                className="rounded-xl border border-violet-500/40 bg-violet-500/15 px-3 py-1.5 font-bold text-violet-200 hover:border-violet-400"
+              >
+                🚀 تحقيق مستقل جديد ↗
+              </button>
+            </div>
+
+            <ProfileCard data={inspectModalEnt.data} />
+            <EvidenceBox data={inspectModalEnt.data} />
+            <DataTree data={inspectModalEnt.data} hidden={HIDDEN_KEYS} />
+
+            {inspectModalEnt.id > 0 && (
+              <div>
+                <div className="mb-1.5 font-bold text-slate-200">🧩 نتائج الوحدات ({entRes?.length ?? "…"})</div>
+                <div className="space-y-1.5">
+                  {entRes?.map((r) => (
+                    <details key={r.id} className="rounded-xl border border-slate-800 bg-slate-950/60">
+                      <summary className="flex cursor-pointer items-center gap-2 p-2">
+                        <span className={r.ok ? "text-emerald-400" : "text-rose-400"}>{r.ok ? "✓" : "✗"}</span>
+                        <b className="mono">{r.module}</b>
+                        <span className="mr-auto text-[10px] text-slate-500">{r.durationMs}ms</span>
+                      </summary>
+                      <div className="p-2">
+                        {r.error && <div className="mb-1 text-rose-400">{r.error}</div>}
+                        <ResultView r={r} compact />
+                      </div>
+                    </details>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        </Modal>
       )}
 
       {pirOpen && <PirModal invId={id} onClose={() => setPirOpen(false)} onSaved={(m) => { say(m); void load(); }} />}
